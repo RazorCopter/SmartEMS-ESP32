@@ -1,0 +1,1111 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+#
+# Renders the Live tab in headless Chrome and asserts its LAYOUT and its battery semantics.
+#
+# WHY A BROWSER
+#
+# The rest of the suite asserts what the page SAYS. 0.18.0 shipped a fleet strip that said all
+# the right things and broke every row onto a second line, and nothing caught it; 0.19.1 shipped
+# one that fitted and scrolled sideways anyway. Both are questions only a layout engine can
+# answer, so this one boots a real one.
+#
+# WHAT IT RENDERS
+#
+# The page as the DEVICE SERVES IT: pulled out of the raw string literal and put through
+# tools/build_web.py's stripper, which is what gzips into flash. Rendering the authored source
+# instead would leave the one transformation between source and screen untested -- and that
+# stripper deletes lines for a living.
+#
+# The fleet comes from tools/demo_fleet.js: three inverters, one of which never replied. No
+# bridge on this desk has that fleet, which is the point.
+#
+# No browser is installed by this script on purpose. It fails loudly when it cannot find one, so
+# a runner image that stops shipping Chrome shows up as a red check rather than as a layout
+# check that quietly stopped rendering anything.
+
+import json
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import build_web
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+# Phone, small tablet, laptop, desktop. The narrow ones are where a row cannot fit and the
+# layout has to hold up by wrapping rather than by overflowing -- they are what catches the
+# 0.18.0 class of bug. 1000 and 1200 guard the opposite failure, the one Tim reported after
+# 0.19.1: something that only misbehaves when there is room to spare.
+WIDTHS = (390, 700, 780, 1000, 1200)
+
+# The battery state most scenarios render with.
+BATTERY_STATE = "{soc:68,power:-1240}"
+
+# Battery states, and what each must be able to say for itself. Rendered from the same page at
+# one width, because these are semantics and not layout.
+#
+# TWO questions, two answers, and the card must not confuse them. The DIRECTION line says which
+# way the charge is heading: up and green gaining, down and red giving back. The BAR says how
+# much is left, coloured by level alone. One variable used to drive both, so a full battery that
+# happened to be charging drew a red bar.
+#
+# Direction is carried by an ARROW as well as a colour, so it survives a reader who cannot tell
+# the red from the green, and the sign of the number never has to be decoded. Asserting only the
+# colour would let a future change drop the arrow and leave the meaning in a hue.
+BATTERY_CASES = [
+    # (label, soc, power, must contain, must NOT contain)
+    # Discharging at a comfortable level: red on the line, green on the bar. Both appear, which
+    # is exactly what a single shared colour could not produce -- so this case alone would have
+    # failed before the split.
+    (
+        "discharging",
+        68,
+        -1240,
+        ["↓", "var(--bad)", 'title="discharging"', "var(--ok)"],
+        ["-1240"],
+    ),
+    # Charging while nearly empty: green on the line, red on the bar. The mirror image.
+    ("charging", 12, 1500, ["↑", "var(--ok)", 'title="charging"', "var(--bad)"], []),
+    # A trickle that rounds away must not claim a direction next to a zero.
+    ("idle", 55, 0.4, ["idle"], ["charging at 0 W", "discharging at 0 W"]),
+    # The middle band, so the orange threshold is not left to inspection.
+    ("half full", 35, -200, ["var(--warn)"], []),
+    # A device reporting power but no state of charge. Asserted on the BAR's own markup, not on
+    # the card's text: this one is discharging, so var(--bad) is legitimately present on the
+    # direction line and a whole-card search would have passed for the wrong reason.
+    #
+    # The fill is invisible here -- an unknown level draws a rect of zero width, same as a
+    # genuine 0% -- and what tells them apart on screen is the em dash where the number goes.
+    # Pinned anyway: emitting "critically low" for a value nobody supplied is wrong wherever it
+    # ends up, and it stops being invisible the day this bar grows a minimum-width sliver.
+    (
+        "state of charge unknown",
+        "null",
+        -1240,
+        ['height="8" fill="var(--dim)"'],
+        ['height="8" fill="var(--bad)"'],
+    ),
+]
+
+# Runs after the page has painted. Verdict goes in document.title, which --dump-dom gives back.
+#
+# Scoped in an IIFE, and not for tidiness: the page has its own top-level say(), and a bare
+# `const say` here is a SyntaxError that kills the whole script -- which reports as "the page
+# did not run" and points at everything except the collision.
+ASSERT_JS = r"""
+(function(){
+const fail = [];
+const say = m => fail.push(m);
+
+// How many LINES an element's text occupies. Not getClientRects().length: an element holding
+// several inline children yields one rect per child, so a pill that reads as one line counts as
+// two. Rects that overlap vertically are the same line.
+function lines(el){
+  const rects=[...el.getClientRects()].filter(r=>r.width>0&&r.height>0);
+  const rows=[];
+  for(const r of rects.sort((a,b)=>a.top-b.top)){
+    const row=rows.find(x=>Math.min(x.bottom,r.bottom)-Math.max(x.top,r.top) > r.height*0.5);
+    if(row){ row.top=Math.min(row.top,r.top); row.bottom=Math.max(row.bottom,r.bottom); }
+    else rows.push({top:r.top,bottom:r.bottom});
+  }
+  return rows.length;
+}
+
+function check(){
+  const rows=[...document.querySelectorAll('.fleetrow')];
+  if(rows.length!==3){ say('expected 3 fleet rows, rendered '+rows.length); return true; }
+
+  // THE original complaint, and the one thing that must hold at every width: the page itself
+  // may not scroll sideways. Asserted on the document rather than on the strip, because "I have
+  // to scroll right to read it" is a property of the page, not of whichever element caused it.
+  const over = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+  if(over > 1) say('the page scrolls sideways by '+over+'px');
+
+  for(const row of rows){
+    // A row may WRAP -- it is a flex container and that is how it survives a phone. What it may
+    // not do is break a single value onto two lines: "1 840" over two lines is the 0.18.0 bug
+    // wearing different markup.
+    for(const v of row.querySelectorAll('.num b, .name b')){
+      if(lines(v)>1) say('a value wraps onto '+lines(v)+' lines: "'+v.textContent.trim()+'"');
+    }
+    if(row.scrollWidth > row.clientWidth + 1){
+      say('a fleet row overflows its own box: '+row.scrollWidth+' > '+row.clientWidth);
+    }
+  }
+
+  // The inverter that never answered has the most to say and the least to show. It must be
+  // marked as such rather than rendered as a row of dashes indistinguishable from a zero.
+  const silent=rows.find(r=>r.textContent.includes('Dak achter'));
+  if(!silent) say('the never-answering inverter is not on screen');
+  else{
+    if(!silent.classList.contains('bad')) say('the never-answering inverter is not marked');
+    if(!silent.textContent.includes('never answered')){
+      say('the never-answering inverter does not say so: "'+silent.textContent.trim().slice(0,60)+'"');
+    }
+  }
+
+  // The legend became load-bearing the moment the word came out of the cell, and it now has
+  // TWO things to carry: what the arrow means, and that the bar answers a different question.
+  // Asserted separately, because dropping either half leaves a card that looks explained.
+  const card=[...document.querySelectorAll('.card')].find(c=>c.querySelector('.soc'));
+  if(!card) say('no battery card for a fleet that reports one');
+  else{
+    const legend=card.textContent;
+    if(!legend.includes('running on stored sun')){
+      say('the battery renders without the legend that explains its arrows');
+    }
+    if(!legend.includes('level and not the direction')){
+      say('the legend does not say the bar colour is the level rather than the direction');
+    }
+  }
+  return true;
+}
+
+// The page fetches before it paints. Poll rather than guess a delay: a fixed timeout that is
+// slightly too short reports "nothing rendered" for a page that was about to.
+let tries=0;
+const tick=setInterval(()=>{
+  if(document.querySelector('.fleetrow') || ++tries>60){
+    clearInterval(tick);
+    try{ check(); }catch(e){ say('the assertions threw: '+e.message); }
+    document.title = fail.length ? 'LAYOUT-FAIL '+fail.join(' || ') : 'LAYOUT-OK';
+  }
+}, 25);
+})();
+"""
+
+
+# The Inverters tab, which is where the page stops reporting and starts accepting input. Both
+# of these were reported from a real bridge on 2026-07-29 and neither is a layout question --
+# they are here because this is the only check that runs the actual page in a browser.
+INVERTERS_JS = r"""
+(function(){
+const fail=[];
+const say=m=>fail.push(m);
+const done=()=>{document.title=fail.length?'LAYOUT-FAIL '+fail.join(' || '):'LAYOUT-OK'};
+let tries=0;
+const tick=setInterval(async()=>{
+  if(!document.querySelector('.fleetrow') && ++tries<=80) return;
+  clearInterval(tick);
+  try{
+    goTab('inv');
+    await new Promise(r=>setTimeout(r,300));
+
+    // 1. "Add one by hand" must send a row the firmware will ACCEPT. It used to send
+    // {driver_id:''}, which validate() refuses with "must name a driver" -- so the button did
+    // nothing but raise an error, every time.
+    let sent=null;
+    const realPatch=window.patch;
+    window.patch=async b=>{sent=b;return{ok:true,body:{}}};
+    const realAlert=window.alert;
+    window.alert=()=>{};
+    await addExtra();
+    window.patch=realPatch; window.alert=realAlert;
+    if(!sent||!sent.additional_devices) say('adding a row by hand sent no device list');
+    else{
+      const row=sent.additional_devices[sent.additional_devices.length-1];
+      if(!row.driver_id) say('the new row names no driver, which the firmware refuses outright');
+      // And it must not land on an address something else already answers at: two units
+      // sharing one destroy each other's replies, and the row would be skipped at boot.
+      // Resolved the way the FIRMWARE resolves it: stored option, else the declared default
+      // (DriverDescriptor::optionOr). Written out here rather than calling the page's own
+      // addressOf(), so that a page which resolves it wrongly cannot agree with itself.
+      //
+      // The earlier version of this assertion read stored options only -- the same blind spot as
+      // the code it was testing -- so it watched a real bridge hand a second inverter the
+      // address the first was already answering at, and said nothing.
+      const addrOf=(driverId,options)=>{
+        const drv=((drivers&&drivers.drivers)||[]).find(x=>x.id===driverId)||{};
+        const opt=(drv.options||[]).find(o=>o.key==='unit_id'||o.key==='address');
+        if(!opt)return '';
+        const stored=String((options||{})[opt.key]??'').trim();
+        return stored!==''?stored:String(opt.default_value??'').trim();
+      };
+      const mine=addrOf(row.driver_id,row.options);
+      if(mine!==''){
+        const others=[[cfg.driver.id,cfg.driver.options],
+                      ...sent.additional_devices.slice(0,-1).map(d=>[d.driver_id,d.options])]
+          .map(([i,o])=>addrOf(i,o));
+        if(others.includes(mine)) say('the new row was given address '+mine+', already in use');
+      }
+    }
+
+    // 1b. A row that is in the configuration but has not started must be VISIBLE and must
+    // offer a way back out. It has no device id, so it gets no ordinary card -- which is how a
+    // freshly added row became impossible to remove without a reboot, on a bridge whose owner
+    // had just been told to open a panel that did not exist.
+    cfg.additional_devices=[...(cfg.additional_devices||[]),
+                            {driver_id:'modbus_profile',label:'',options:{unit_id:'9'}}];
+    paintInverters();
+    await new Promise(r=>setTimeout(r,100));
+    const inv=document.getElementById('inv');
+    if(!inv.textContent.includes('starts after a restart')){
+      say('a configured row that has not started is nowhere on the page');
+    }
+    if(![...inv.querySelectorAll('button')].some(b=>b.getAttribute('data-act')==='remove-extra')){
+      say('a configured row that has not started offers no way to remove it');
+    }
+
+    // 1c. Which rows are pending is decided by DRIVER, not by position. planDevices refuses a
+    // row whose driver cannot share a bus and lets later ones through, so counting started
+    // devices names the wrong row -- and its Remove button would take out an inverter that is
+    // running perfectly well.
+    cfg.additional_devices=[{driver_id:'modbus_profile',label:'Garage',options:{unit_id:'2'}},
+                            {driver_id:'eversolar_legacy',label:'Refused',options:{address:'17'}},
+                            {driver_id:'modbus_profile',label:'Dak achter',options:{unit_id:'3'}}];
+    // What the BRIDGE says started: slots 1 and 3. Slot 2 was refused. Said here rather than
+    // left to be inferred -- inferring it is what put the Remove button on a running inverter,
+    // twice.
+    devCache['modbus_profile-GW2400ABC'].config_slot=1;
+    devCache['modbus_profile-GW3300XYZ'].config_slot=3;
+    paintInverters();
+    await new Promise(r=>setTimeout(r,150));
+    const pend=[...document.querySelectorAll('#inv .card')]
+      .filter(c=>c.textContent.includes('starts after a restart'));
+    if(pend.length!==1) say('expected one pending row, drew '+pend.length);
+    else{
+      if(!pend[0].textContent.includes('Refused')){
+        say('the pending card names a running inverter: "'+pend[0].querySelector('b').textContent+'"');
+      }
+      const btn=pend[0].querySelector('button[data-act="remove-extra"]');
+      if(!btn||btn.getAttribute('data-val')!=='1'){
+        say('the remove button points at the wrong configuration row: '+(btn&&btn.getAttribute('data-val')));
+      }
+    }
+
+    // 1d. A pending row must be CORRECTABLE, not merely removable. It is the row most likely to
+    // still be wrong -- usually one address or one register map away from working -- and it was
+    // the only row that could not be fixed without restarting first, then fixing, then
+    // restarting again. It gets the same form a running inverter gets, keyed on the
+    // configuration slot, which is the only handle a row without a device id has.
+    cfg.additional_devices=[{driver_id:'modbus_profile',label:'Garage',options:{profile:'sph_3_6kw',unit_id:'2'}},
+                            {driver_id:'eversolar_legacy',label:'Refused',options:{address:'17'}},
+                            {driver_id:'modbus_profile',label:'Dak achter',options:{profile:'mic_tl_x',unit_id:'3'}}];
+    devCache['modbus_profile-GW2400ABC'].config_slot=1;
+    devCache['modbus_profile-GW3300XYZ'].config_slot=3;
+    panel=null; devDraft=null; paintInverters();
+    await new Promise(r=>setTimeout(r,120));
+    const pcard=[...document.querySelectorAll('#inv .card')]
+      .find(c=>c.textContent.includes('starts after a restart'));
+    const open=pcard&&[...pcard.querySelectorAll('button')]
+      .find(b=>b.getAttribute('data-act')==='panel'&&(b.getAttribute('data-val')||'').startsWith('x:'));
+    if(!open) say('a pending row offers no way to correct it, only to delete it');
+    else{
+      open.click();
+      await new Promise(r=>setTimeout(r,150));
+      const drv=document.getElementById('dv_drv'), lab=document.getElementById('dv_label');
+      if(!drv||!lab) say('opening a pending row drew no form');
+      else{
+        // What is STORED for THAT row -- not the first row's values, which is what a form
+        // hanging off a running device would have had to fall back to.
+        if(drv.value!=='eversolar_legacy') say('the pending form shows the wrong driver: '+drv.value);
+        if(lab.value!=='Refused') say('the pending form shows the wrong name: '+lab.value);
+        const addr=document.getElementById('dv_o_address');
+        if(!addr) say('the pending form offers no address field');
+        else if(addr.value!=='17') say('the pending form shows the wrong address: '+addr.value);
+
+        // And Save must rewrite that slot and leave its siblings exactly as stored.
+        lab.value='Corrected';
+        let body=null; const rp=window.patch;
+        window.patch=async b=>{body=b;return{ok:true,body:{}}};
+        await saveDevice(2);
+        window.patch=rp;
+        const arr=body&&body.additional_devices;
+        if(!arr||arr.length!==3) say('saving a pending row did not send the whole device list');
+        else{
+          if(arr[1].label!=='Corrected') say('the edit landed on row '+arr.findIndex(d=>d.label==='Corrected')+', not row 1');
+          if(arr[0].label!=='Garage'||arr[2].label!=='Dak achter') say('saving one row rewrote its siblings');
+          if(arr[0].options.profile!=='sph_3_6kw') say('a sibling row lost its stored options');
+        }
+      }
+    }
+
+    // 1e. The form edits the CONFIGURATION, not the running device. Those differ for exactly as
+    // long as a saved change is waiting for a restart -- which is when someone is most likely to
+    // open the card again. Reading identity.driver_id showed the OLD driver there, so correcting
+    // a typo in the name and pressing Save wrote the old driver back over the pending change.
+    panel=null; devDraft=null;
+    const realDriver=cfg.driver;
+    cfg.driver={id:'mock',label:'Schuur',options:{unit_id:'4'}};
+    togglePanel('s:eversolar_legacy-EU00T112345678');
+    await new Promise(r=>setTimeout(r,150));
+    const psel=document.getElementById('dv_drv');
+    if(!psel) say('the primary settings panel drew no form');
+    else if(psel.value!=='mock'){
+      say('the form shows the running driver ('+psel.value+') instead of the saved one, so Save would revert the pending change');
+    }
+    togglePanel(null); cfg.driver=realDriver; devDraft=null;
+    await new Promise(r=>setTimeout(r,100));
+
+    // 1h. A driver that polls one device per bridge must be refused HERE, not at the restart.
+    // planDevices() accepts nothing about it: the API stores the row, the page shows it waiting,
+    // and the boot after the restart skips it. The page used to have no way to know -- the
+    // driver list did not carry the answer -- so it guessed by copying the primary's driver,
+    // which for such a driver is the one guess guaranteed to be wrong.
+    panel=null; devDraft=null;
+    const keepDriver=cfg.driver, keepExtras=cfg.additional_devices;
+    cfg.driver={id:'solax_x1',label:'Vader',options:{address:'10'}};
+    cfg.additional_devices=[];
+    let added=null, said=null;
+    const rp2=window.patch, ra2=window.alert;
+    window.patch=async b=>{added=b;return{ok:true,body:{}}};
+    window.alert=m=>{said=m};
+    await addExtra();
+    window.patch=rp2; window.alert=ra2;
+    if(added) say('a second row was added for a driver that polls one device per bridge');
+    if(!said||!/one inverter per bridge/i.test(said)) say('adding it was refused without saying why: '+said);
+
+    // And typing one in by hand must be refused for the same reason, with the reason. This is
+    // the path the alert cannot cover: an existing row whose driver is changed to an exclusive
+    // one and saved.
+    const twice=addressProblem({additional_devices:[{driver_id:'solax_x1',options:{address:'11'}}]});
+    if(!twice||!/one device per bridge/i.test(twice)){
+      say('two rows of a one-per-bridge driver were accepted: '+twice);
+    }
+    // A single row of it is fine -- it is the SECOND that cannot start. Refusing the first would
+    // make the driver unusable altogether.
+    cfg.additional_devices=[];
+    const once=addressProblem({driver:{id:'solax_x1',options:{address:'10'}},additional_devices:[]});
+    if(once) say('one row of a one-per-bridge driver was refused: '+once);
+    cfg.driver=keepDriver; cfg.additional_devices=keepExtras;
+    panel=null; devDraft=null; paintInverters();
+    await new Promise(r=>setTimeout(r,100));
+
+    // 1f. An OPEN PANEL is work in progress. A raw-bus recording runs for thirty seconds and a
+    // firmware upload longer, and neither holds focus -- so the focus guard alone left both
+    // being rebuilt every few seconds while they ran.
+    togglePanel('cap');
+    await new Promise(r=>setTimeout(r,200));
+    const mark=document.createElement('span'); mark.id='panel-probe';
+    document.getElementById('inv').appendChild(mark);
+    for(let i=0;i<5;i++){ S.totals.ac_power_w=2000+i; paintTick(); await new Promise(r=>setTimeout(r,20)); }
+    if(!document.getElementById('panel-probe')) say('the tab was rebuilt under an open panel');
+    // And it must resume the moment that panel is closed, or the tab is frozen for good.
+    togglePanel('cap');
+    await new Promise(r=>setTimeout(r,150));
+    const mark2=document.createElement('span'); mark2.id='panel-probe-2';
+    document.getElementById('inv').appendChild(mark2);
+    S.totals.ac_power_w=9999; paintTick();
+    await new Promise(r=>setTimeout(r,60));
+    if(document.getElementById('panel-probe-2')) say('the tab never repainted again after closing the panel');
+
+    // 1g. A refusal must reach the reader from a PENDING card too. That card has no form, so
+    // no #dv_msg, and say() begins with `if(!m)return` -- a 400 produced nothing at all: no
+    // message, no alert, the row still sitting there. The firmware revalidates every remaining
+    // row on any change to the array, so a legacy value in a SIBLING row refuses the removal of
+    // an unrelated one, which is how a row became permanently unremovable in silence.
+    cfg.additional_devices=[...(cfg.additional_devices||[]),
+                            {driver_id:'modbus_profile',label:'Pending',options:{unit_id:'9'}}];
+    paintInverters();
+    await new Promise(r=>setTimeout(r,120));
+    let told=null;
+    const realAlert2=window.alert, realConfirm=window.confirm, realPatch2=window.patch;
+    window.alert=m=>{told=m};
+    window.confirm=()=>true;
+    window.patch=async()=>({ok:false,status:400,why:'additional_devices[0].options: bad value'});
+    await removeExtraAt(cfg.additional_devices.length-1);
+    window.alert=realAlert2; window.confirm=realConfirm; window.patch=realPatch2;
+    if(!told) say('a refused removal from a pending card said nothing at all');
+    else if(!told.includes('bad value')) say('the refusal did not carry the reason: '+told);
+
+    // 2. A control being used must survive the five-second refresh. Every paint replaces the
+    // tab's innerHTML, which shuts an open <select> -- so the driver list could not be read to
+    // the bottom before it closed itself.
+    togglePanel('wiz'); wizStep=4; paintInverters();
+    await new Promise(r=>setTimeout(r,100));
+    const sel=document.querySelector('#wizcard select');
+    if(!sel) say('the wizard offers no driver dropdown to choose from');
+    else{
+      sel.focus();
+      paintTick();   // the five-second refresh arriving, not an action
+      await new Promise(r=>setTimeout(r,50));
+      if(document.querySelector('#wizcard select')!==sel){
+        say('a refresh replaced the driver dropdown while it was being used');
+      }
+      // The other half: the guard must RELEASE. A tab that stops updating once anything was
+      // ever touched is a worse bug than the one being fixed.
+      //
+      // Both guards have to come off, and this assertion predates the second one: blurring the
+      // dropdown leaves the WIZARD open, and an open panel is deliberately left alone now. So
+      // close that too, or this asserts a repaint that is correctly refused.
+      sel.blur();
+      togglePanel('wiz');
+      await new Promise(r=>setTimeout(r,50));
+      const probe=document.createElement('span'); probe.id='release-probe';
+      document.getElementById('inv').appendChild(probe);
+      paintTick();
+      await new Promise(r=>setTimeout(r,50));
+      if(document.getElementById('release-probe')){
+        say('the tab never repainted again after the control was left alone');
+      }
+    }
+
+    // 3. And it must not release too little. A BUTTON keeps focus after it is clicked, so
+    // counting one as "busy" would have frozen the Live tab the moment somebody opened it --
+    // a worse and quieter bug than the dropdown it was meant to fix.
+    goTab('live');
+    await new Promise(r=>setTimeout(r,200));
+    const nav=document.querySelector('nav button[data-t="live"]');
+    if(!nav) say('no nav button to test focus against');
+    else{
+      nav.focus();
+      const marker=document.createElement('span');
+      $('#live').appendChild(marker);
+      paintTick();
+      await new Promise(r=>setTimeout(r,50));
+      if(marker.isConnected) say('a focused nav button stopped the Live tab from updating');
+    }
+  }catch(e){ say('the interaction assertions threw: '+e.message); }
+  done();
+},25);
+})();
+"""
+
+
+# A bridge that has just been provisioned: on the network, admin password set, and nothing ever
+# said about the RS485 side. The firmware still starts its highest-priority driver, which never
+# answers -- so from the poll results alone this is indistinguishable from a miswired bus.
+#
+# It used to be shown as one: three named wiring causes, A/B swapped at the top, on the very
+# first screen after setup. Everything here exists so that the page reads the CONFIG instead and
+# invites rather than accuses.
+FRESH_BRIDGE_JS = r"""
+(function(){
+const fail=[];
+const say=m=>fail.push(m);
+let tries=0;
+const tick=setInterval(async()=>{
+  if(!cfg && ++tries<=80) return;
+  clearInterval(tick);
+  try{
+    if(!neverConfigured()) say('the fresh-bridge stub was not recognised as unconfigured');
+    for(const tab of ['live','inv']){
+      goTab(tab);
+      await new Promise(r=>setTimeout(r,250));
+      const body=document.getElementById(tab).textContent;
+      if(!body.includes('No inverter set up yet')){
+        say(tab+' does not say an inverter still has to be set up');
+      }
+      // The wiring diagnosis is for a bus somebody has connected. Naming a fault on one that
+      // was never wired is the accusation this whole branch exists to stop.
+      for(const accusation of ['A and B swapped','Termination in the wrong place','never replied']){
+        if(body.includes(accusation)) say(tab+' blames the wiring: "'+accusation+'"');
+      }
+    }
+    // Live must offer a way in rather than a dead headline.
+    goTab('live');
+    await new Promise(r=>setTimeout(r,250));
+    if(!document.querySelector('#live button')) say('Live offers nothing to do next');
+    // And the header must not raise an alarm about a bus nobody has connected.
+    const chips=document.getElementById('chips');
+    if(chips.querySelector('.dot.bad')) say('the header shows a fault on an unconfigured bridge');
+  }catch(e){ say('the fresh-bridge assertions threw: '+e.message); }
+  document.title=fail.length?'LAYOUT-FAIL '+fail.join(' || '):'LAYOUT-OK';
+},25);
+})();
+"""
+
+
+# A working bridge whose driver.id was never filled in. "Empty" means the firmware picks the
+# highest-priority driver, so somebody who wires up the inverter that driver serves and never
+# opens the wizard has exactly this configuration -- and 1850 W on screen.
+AUTOPICK_JS = r"""
+(function(){
+const fail=[];
+let tries=0;
+const tick=setInterval(async()=>{
+  if(!cfg && ++tries<=80) return;
+  clearInterval(tick);
+  try{
+    if(neverConfigured()) fail.push('a producing bridge was called unconfigured');
+    goTab('live');
+    await new Promise(r=>setTimeout(r,250));
+    const live=document.getElementById('live').textContent;
+    if(live.includes('No inverter set up yet')) fail.push('Live hides a producing inverter');
+    // sp() separates thousands with a THIN SPACE (U+2009), not an ordinary one. Matching on
+    // the plain-space form silently found nothing and reported the production as missing.
+    if(!live.includes('1\u2009850')) fail.push('Live does not show the production');
+  }catch(e){ fail.push('the auto-pick assertions threw: '+e.message); }
+  document.title=fail.length?'LAYOUT-FAIL '+fail.join(' || '):'LAYOUT-OK';
+},25);
+})();
+"""
+
+
+# The Integrations tab reports connection states -- MQTT up or down, how many Modbus clients are
+# attached. Those are exactly what somebody opens that tab to look at, and leaving them out of
+# its signature is the mirror of the bug this change fixes: the page would sit there showing what
+# was true a minute ago.
+INTEGRATIONS_JS = r"""
+(function(){
+const fail=[];
+const say=m=>fail.push(m);
+let tries=0;
+const tick=setInterval(async()=>{
+  if((!cfg||!S) && ++tries<=80) return;
+  clearInterval(tick);
+  try{
+    goTab('int');
+    await new Promise(r=>setTimeout(r,400));
+    const before=document.getElementById('int').textContent;
+    S.bridge.mqtt_connected=false;
+    S.bridge.modbus_clients=3;
+    paintTick();
+    await new Promise(r=>setTimeout(r,80));
+    if(document.getElementById('int').textContent===before){
+      say('the tab did not notice MQTT dropping or a Modbus client attaching');
+    }
+    // ...and it still must not rebuild itself for nothing.
+    const probe=document.createElement('span'); probe.id='int-probe';
+    document.getElementById('int').appendChild(probe);
+    paintTick();
+    await new Promise(r=>setTimeout(r,80));
+    if(!document.getElementById('int-probe')) say('an idle refresh rebuilt the tab anyway');
+  }catch(e){ say('the integrations assertions threw: '+e.message); }
+  document.title=fail.length?'LAYOUT-FAIL '+fail.join(' || '):'LAYOUT-OK';
+},25);
+})();
+"""
+
+
+# A save's confirmation is written into the open panel. MQTT, Modbus and Access then repainted
+# that panel on the next line, which replaced the message with a fresh hidden one: nobody ever
+# saw a save succeed.
+SAVE_JS = r"""
+(function(){
+const fail=[];
+const say=m=>fail.push(m);
+let tries=0;
+const tick=setInterval(async()=>{
+  if((!cfg||!S) && ++tries<=80) return;
+  clearInterval(tick);
+  const rp=window.patch;
+  window.patch=async()=>({ok:true,body:{}});
+  try{
+    for(const [t,p,save,id] of [['int','mqtt',saveMqtt,'mq_msg'],['int','modbus',saveModbus,'mb_msg'],
+                                ['bridge','access',saveAccess,'ac_msg']]){
+      goTab(t); panel=p; paint();
+      await save();
+      const m=document.getElementById(id);
+      if(!m||m.classList.contains('hide')||!m.textContent.includes('Saved'))
+        say('the '+p+' save confirmation was wiped by its own repaint');
+    }
+  }catch(e){ say('the save assertions threw: '+e.message); }
+  finally{ window.patch=rp; panel=null; }
+  document.title=fail.length?'LAYOUT-FAIL '+fail.join(' || '):'LAYOUT-OK';
+},25);
+})();
+"""
+
+# The Health tab: counters that tick on every poll, and a log the reader scrolls through. The
+# tab was rebuilt to move those counters, which threw the log -- and the reader's place in it --
+# back to the top every few seconds.
+HEALTH_JS = r"""
+(function(){
+const fail=[];
+const say=m=>fail.push(m);
+let tries=0;
+const tick=setInterval(async()=>{
+  if((!cfg||!diag) && ++tries<=80) return;
+  clearInterval(tick);
+  try{
+    goTab('health');
+    await new Promise(r=>setTimeout(r,400));
+    // The four counters are one grid row at this width, so they must start at the same
+    // height. They did not, for as long as the page carried a .card+.card stacking margin:
+    // inside a grid that pushed every tile but the first down 12px and left tile one
+    // stretched over the whole row. The rule is gone; this is what keeps it gone.
+    const tiles=[...document.querySelectorAll('.tiles>.card')];
+    if(tiles.length!==4) say('expected 4 health tiles, rendered '+tiles.length);
+    else{
+      const tops=tiles.map(t=>Math.round(t.getBoundingClientRect().top));
+      if(Math.max(...tops)-Math.min(...tops)>1) say('the health tiles do not share a top: '+tops.join(','));
+    }
+    const box=document.querySelector('#logbox');
+    if(!box) say('no log box on the Health tab');
+    else{
+      for(let i=0;i<5;i++){
+        // Minutes, not seconds: up() renders 100..104 s as the same "1 m", so an assertion on
+        // those would have watched a value that cannot move and called it frozen.
+        // Uptime, free memory and the poll totals are drawn from /status (liveDiag), so that
+        // is where they move.
+        S.bridge=S.bridge||{}; S.bridge.uptime_seconds=60*(i+1); S.bridge.free_heap_bytes=180000+i;
+        S.poll_success_total=500+i;
+        paintTick();
+        await new Promise(r=>setTimeout(r,20));
+      }
+      if(document.querySelector('#logbox')!==box) say('the log was rebuilt to move a counter');
+      // The other half: the counters must still be moving.
+      if(!/5 m/.test(document.querySelector('#h_up').textContent)) say('the uptime stopped updating');
+      if(!/504/.test(document.querySelector('#h_polls').textContent)) say('the poll counter stopped updating');
+    }
+  }catch(e){ say('the health assertions threw: '+e.message); }
+  document.title=fail.length?'LAYOUT-FAIL '+fail.join(' || '):'LAYOUT-OK';
+},25);
+})();
+"""
+
+
+# The Bridge tab, which is all configuration and two readouts that move on their own. Nothing
+# there needs rebuilding when the clock ticks -- and rebuilding it cost a ticked "include
+# passwords" box and a chosen backup file every few seconds, because innerHTML replaces the
+# elements underneath it and takes everything not in cfg with them.
+BRIDGE_JS = r"""
+(function(){
+const fail=[];
+const say=m=>fail.push(m);
+let tries=0;
+const tick=setInterval(async()=>{
+  if((!cfg||!S) && ++tries<=80) return;
+  clearInterval(tick);
+  try{
+    goTab('bridge');
+    await new Promise(r=>setTimeout(r,400));
+    const box=document.querySelector('#bk_sec');
+    if(!box){ say('no include-passwords checkbox to test'); }
+    else{
+      box.checked=true;
+      box.blur();                       // not focused: the focus guard must not be what saves it
+      const clockBefore=document.querySelector('#bridge_clock').textContent;
+      for(let i=0;i<6;i++){
+        S.bridge.time='2026-07-29 10:0'+i+':0'+i;
+        S.bridge.wifi_rssi_dbm=-54-i;
+        paintTick();
+        await new Promise(r=>setTimeout(r,20));
+      }
+      if(document.querySelector('#bk_sec')!==box) say('the tab was rebuilt while only the clock moved');
+      if(!box.checked) say('the ticked box was reset by a repaint');
+      // ...and the data must still be live. A tab that never updates is the other failure.
+      if(document.querySelector('#bridge_clock').textContent===clockBefore){
+        say('the clock stopped updating');
+      }
+      if(!document.querySelector('#bridge_wifi').textContent.includes('-59')){
+        say('the signal strength stopped updating');
+      }
+    }
+  }catch(e){ say('the bridge assertions threw: '+e.message); }
+  document.title=fail.length?'LAYOUT-FAIL '+fail.join(' || '):'LAYOUT-OK';
+},25);
+})();
+"""
+
+
+# Both clipboard paths, because only one of them ever runs on a device. navigator.clipboard does
+# not exist outside a secure context, and the only non-HTTPS origin browsers count as one is
+# localhost -- never a LAN address. So on every bridge, reached by IP over plain HTTP, the API
+# path is unavailable and the selection fallback IS the feature. It shipped reporting failure on
+# every device for exactly that reason: the API path works on a developer's desk, which is the
+# only place it was ever exercised. Reported from a browser, 2026-10-22.
+def _copy_repeat_js() -> str:
+    """Click twice, then wait out the restore and read the label."""
+    return (
+        "(function(){\n"
+        "const fail=[];const say=m=>fail.push(m);\n"
+        "Object.defineProperty(navigator,'clipboard',{configurable:true,value:undefined});\n"
+        "document.execCommand=()=>true;\n"
+        "setTimeout(()=>{\n"
+        "  let btn=null;\n"
+        "  for(const name of TABS){goTab(name);\n"
+        "    btn=[...document.querySelectorAll('button')]"
+        ".find(x=>x.textContent.trim()==='Copy as text');\n"
+        "    if(btn)break;}\n"
+        "  if(!btn){document.title='LAYOUT-FAIL no Copy as text button on any tab';return}\n"
+        "  btn.click();btn.click();\n"
+        "  setTimeout(()=>{\n"
+        "    const now=btn.textContent.trim();\n"
+        "    if(now!=='Copy as text')"
+        "say('after two clicks the button settled on '+JSON.stringify(now));\n"
+        "    document.title=fail.length?'LAYOUT-FAIL '+fail.join(' || '):'LAYOUT-OK';\n"
+        "  },2300);\n"
+        "},300);})();"
+    )
+
+
+def copy_js(case: str) -> str:
+    """One of the worlds the two copy buttons land in. Only some of them are real browsers.
+
+    "https"    the developer's desk: clipboard API present and usable.
+    "http"     every bridge: navigator.clipboard is not exposed outside a secure context, and
+               the only non-HTTPS origin that counts as one is localhost, never a LAN address.
+    "denied"   a secure context that refuses the write, as Chrome does when the document is not
+               focused. The only path that reaches the promise's rejection handler.
+    "shim"     something assigned navigator.clipboard on an insecure origin and its writeText
+               throws, as a polyfill or an extension can. Not a browser; the only world that
+               reaches the try in copyText, and the reason that try exists.
+    "noexec"   the fallback runs and execCommand returns false.
+    "throws"   the fallback runs and execCommand throws, as it can in a sandboxed frame.
+    "repeat"   plain HTTP, clicked twice inside the two seconds before the label is restored.
+               Asserted after the restore has run, so it costs a slower render than the rest.
+
+    Three invariants hold in every world, and each of them shipped broken once: nothing is left
+    behind in the DOM, the caret is not abandoned in the scratch textarea, and both buttons
+    respond rather than only the one a test happens to click.
+    """
+    # Which clipboard stub is installed IS the world: the API being present is what a secure
+    # context means, and the page reads nothing else to decide. Spelled out per case rather
+    # than falling through an else -- noexec and throws used to land on the rejecting stub and
+    # nobody noticed, because an isSecureContext guard meant it was never called.
+    if case == "https":
+        clipboard = "value:{writeText:t=>{api.push(t.length);return Promise.resolve()}}"
+    elif case == "denied":
+        clipboard = (
+            "value:{writeText:t=>{api.push(t.length);"
+            "return Promise.reject(new Error('refused'))}}"
+        )
+    elif case == "shim":
+        # Synchronously, not a rejected promise. A shim returning a value with no .then throws
+        # in the same place for the same reason, so one world covers both.
+        clipboard = "value:{writeText:t=>{api.push(t.length);throw new Error('shim')}}"
+    else:  # http, noexec, throws: no API at all, as on every bridge
+        clipboard = "value:undefined"
+    if case == "throws":
+        settle = "throw new Error('blocked')"
+    elif case == "noexec":
+        settle = "return false"
+    else:
+        settle = "return true"
+    # A fallback that forgets to select anything would still "succeed" against a stub that
+    # ignores the selection, so the stub records what was selected when it was called.
+    stub = (
+        "document.execCommand=c=>{exec.push(c);const a=document.activeElement;"
+        "sel.push(a?a.tagName+':'+((a.selectionEnd|0)-(a.selectionStart|0)):'none');"
+        f"{settle}}};"
+    )
+    worked = case not in ("noexec", "throws")
+    label = "Copied" if worked else "Could not copy — select it by hand"
+    if case == "repeat":
+        # Long after the restore timer, so the subject is the label it settles on.
+        return _copy_repeat_js()
+    checks = [
+        f"if(btn.textContent.trim()!=={label!r})"
+        "say('Copy as text reported '+JSON.stringify(btn.textContent.trim()));",
+        f"if(other&&other.textContent.trim()!=={label!r})"
+        "say('Copy for an issue reported '+JSON.stringify(other.textContent.trim()));",
+        # The scratch textarea is removed, and the caret is not left sitting in it.
+        "if(document.querySelectorAll('textarea').length!==before)"
+        "say('a textarea was left behind: '+before+' -> '"
+        "+document.querySelectorAll('textarea').length);",
+        "if(document.activeElement&&document.activeElement.tagName==='TEXTAREA')"
+        "say('the caret was abandoned in the scratch textarea');",
+        # Focus was parked on a known element before the click. Removing the textarea alone
+        # sends focus to body, so only an element to come BACK to can tell a restore from its
+        # absence; a programmatic click does not move focus by itself.
+        "if(document.activeElement!==parked)"
+        "say('focus was not given back, it sits on '"
+        "+(document.activeElement?document.activeElement.tagName:'nothing'));",
+    ]
+    if case == "https":
+        checks += [
+            "if(api.length===0)say('a secure context stopped using the clipboard API');",
+            "if(exec.length)say('a secure context fell back to execCommand: '+exec);",
+        ]
+    elif case == "denied":
+        checks += [
+            "if(api.length===0)say('the clipboard API was not tried first');",
+            "if(!exec.includes('copy'))"
+            "say('a refused write did not fall back: '+JSON.stringify(exec));",
+        ]
+    else:
+        checks += [
+            "if(!exec.includes('copy'))"
+            "say('no fallback was attempted: '+JSON.stringify(exec));",
+            "if(!/^TEXTAREA:[1-9]/.test(sel[0]||''))"
+            "say('nothing was selected to copy: '+JSON.stringify(sel));",
+        ]
+        if case == "shim":
+            checks.append(
+                "if(api.length===0)say('the shim was never called, so the try was not entered');"
+            )
+        else:
+            checks.append(
+                "if(api.length)say('the clipboard API was reached with none exposed');"
+            )
+    return (
+        "(function(){\n"
+        "const fail=[];const say=m=>fail.push(m);"
+        "const api=[];const exec=[];const sel=[];\n"
+        # Declared out here, not in the try: the assertions run in a later tick and a
+        # block-scoped binding is not visible from there.
+        "let btn=null;let other=null;let before=0;let parked=null;\n"
+        "Object.defineProperty(navigator,'clipboard',{configurable:true,"
+        + clipboard
+        + "});\n"
+        + stub
+        + "\nconst pick=label=>{for(const name of TABS){goTab(name);\n"
+        "  const b=[...document.querySelectorAll('button')]"
+        ".find(x=>x.textContent.trim()===label);\n"
+        "  if(b)return b;} return null;};\n"
+        "setTimeout(()=>{\n"
+        "  try{\n"
+        "    btn=pick('Copy as text');other=pick('Copy for an issue');\n"
+        "    if(!btn)say('no Copy as text button on any tab');\n"
+        "    if(!other)say('no Copy for an issue button on any tab');\n"
+        "    before=document.querySelectorAll('textarea').length;\n"
+        "    parked=document.querySelector('nav button');if(parked)parked.focus();\n"
+        "    if(btn)btn.click();\n"
+        "    if(other)other.click();\n"
+        "  }catch(e){say('the copy assertions threw: '+e.message);}\n"
+        # One tick after the click, not straight after it. A refused clipboard write falls back
+        # from the promise's rejection handler, which is a microtask, so asserting synchronously
+        # saw exec=[] and called a working fallback broken.
+        "  setTimeout(()=>{\n"
+        "    try{ if(btn){" + "".join(checks) + "} }\n"
+        "    catch(e){say('the copy assertions threw: '+e.message);}\n"
+        "    document.title=fail.length?'LAYOUT-FAIL '+fail.join(' || '):'LAYOUT-OK';\n"
+        "  },50);\n"
+        "},400);})();"
+    )
+
+
+def build_page(stripped: str, stub: str, battery: str, extra_js: str) -> str:
+    """The served page with the stub attached, and the assertions after it.
+
+    The battery override goes in ahead of the stub so the stub reads it; both go ahead of the
+    page's own script, for the reason build_web.inject_before_script explains. The assertions
+    go LAST, after the page has defined everything they inspect.
+    """
+    page = build_web.inject_before_script(
+        stripped, f"window.__demoBattery={battery};", stub
+    )
+    return page.replace("</body>", f"<script>{extra_js}</script></body>", 1)
+
+
+def render(chrome: str, page: str, width: int, scratch: str, tag: str) -> str:
+    path = pathlib.Path(scratch) / f"page-{tag}.html"
+    path.write_text(page, encoding="utf-8")
+    result = subprocess.run(
+        [
+            chrome,
+            "--headless",
+            "--disable-gpu",
+            "--no-sandbox",
+            f"--window-size={width},900",
+            "--virtual-time-budget=6000",
+            "--dump-dom",
+            path.as_uri(),
+        ],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    verdict = re.search(r"<title>(LAYOUT-[^<]*)</title>", result.stdout)
+    return verdict.group(1) if verdict else ""
+
+
+def report(label: str, verdict: str) -> int:
+    if verdict.startswith("LAYOUT-OK"):
+        print(f"{label}: OK")
+        return 0
+    print(f"{label}: FAIL")
+    if not verdict:
+        print("  no verdict; the page did not run")
+        return 1
+    for problem in verdict.removeprefix("LAYOUT-FAIL ").split(" || "):
+        print("  " + problem)
+    return 1
+
+
+# A serial number is bytes off the RS485 bus, and the only filter on them is "printable ASCII"
+# -- which includes the apostrophe. The dashboard used to build its per-device buttons as
+# onclick="togglePanel('m:${esc(id)}')", and esc() does NOT save that: the browser HTML-decodes
+# an attribute value before compiling the inline handler, so &#39; is an apostrophe again by the
+# time it runs. A device reporting the serial below closed the string and ran what followed, in
+# the admin's authenticated session, where sessionStorage holds the Basic-auth token.
+#
+# BOTH halves are asserted, because either alone passes for the wrong reason: the payload must
+# not run, AND the button must still open its panel. Escaping harder satisfies the first and
+# breaks the second; removing the button satisfies both and ships a dead dashboard.
+HOSTILE_SERIAL = "x');window.__pwned=1;//"
+
+HOSTILE_SERIAL_JS = r"""
+(function(){
+const fail=[];
+const say=m=>fail.push(m);
+const done=()=>{document.title=fail.length?'LAYOUT-FAIL '+fail.join(' || '):'LAYOUT-OK'};
+// Injected from HOSTILE_SERIAL, never spelled again. Review defeated the whole check by
+// changing one character of the fixture: the DOM scan probed a SEPARATE hardcoded literal,
+// so the two drifted apart and a live reintroduced XSS passed with RESULT: PASS. Two copies
+// of one string is one copy too many when a mismatch fails silent.
+const PAYLOAD=__PAYLOAD__;
+let tries=0;
+// The per-device cards live on the Inverters tab, so this has to go there first -- and wait for
+// loadInverters() to have filled the caches the cards render from.
+const tick=setInterval(()=>{
+  if(typeof goTab==='function' && tab!=='inv') goTab('inv');
+  let b=document.querySelector('[data-act="panel"][data-val^="m:"]');
+  if(!b && ++tries<=120) return;
+  clearInterval(tick);
+  try{
+    if(!b){say('no readings button rendered at all');done();return}
+    if(window.__pwned){say('the payload ran while the page was rendering');done();return}
+    // The defence that does not depend on how the source was written. A shape check in
+    // check_web_js.py can always be evaded by building the same string another way; this
+    // asks the RENDERED page whether any handler attribute ended up carrying bus bytes.
+    const scan=where=>{
+      for(const el of document.querySelectorAll('*')){
+        for(const a of el.attributes){
+          if(/^on/i.test(a.name) && a.value.indexOf(PAYLOAD)>=0)
+            say('a rendered '+a.name+' attribute on '+where+' carries the device serial: '
+                +a.value.slice(0,60));
+        }
+      }
+    };
+    // Every tab, not just this one. drawTab() paints only the active section, so a scan that
+    // stays on Inverters never sees what Live, Integrations, Health or Bridge render. None of
+    // them puts a device id in a handler today; the point is that a regression there would
+    // otherwise be invisible to the one check built to catch exactly that.
+    for(const t of ['live','inv','int','health','bridge']){
+      try{goTab(t)}catch(e){say('goTab('+t+') threw: '+e.message);continue}
+      scan(t);
+    }
+    goTab('inv');
+    // The sweep repaints, so the button captured before it is detached and a click on it
+    // never reaches the delegated listener on document. Re-query after the last repaint.
+    b=document.querySelector('[data-act="panel"][data-val^="m:"]');
+    if(!b){say('the readings button did not survive the tab sweep');done();return}
+    const want=b.getAttribute('data-val');
+    // If the fixture ever stops carrying the payload this whole check is vacuous, so it says so
+    // rather than passing quietly.
+    if(want.indexOf(PAYLOAD)<0){say('the fixture lost its payload, so nothing was tested: '+want);done();return}
+    b.click();
+    setTimeout(()=>{
+      if(window.__pwned) say('the payload ran when the readings button was clicked');
+      if(panel!==want) say('the readings button did not open its panel: panel='+panel);
+      // The settings button carries the identical payload and was equally exploitable, so a
+      // regression reintroduced in only that path must not pass here either.
+      const sb=document.querySelector('[data-act="panel"][data-val^="s:"]');
+      if(!sb){say('no settings button rendered');done();return}
+      sb.click();
+      setTimeout(()=>{
+        if(window.__pwned) say('the payload ran when the settings button was clicked');
+        if(panel!==sb.getAttribute('data-val')) say('the settings button did not open its panel');
+        done();
+      },250);
+    },250);
+  }catch(e){say('threw: '+e.message);done()}
+},25);})();
+"""
+
+
+def main() -> int:
+    stripped = build_web.served_page()
+    stub = (ROOT / "tools" / "demo_fleet.js").read_text(encoding="utf-8")
+
+    chrome = build_web.find_chrome()
+    if chrome is None:
+        print("dashboard layout: FAIL (no Chrome/Chromium on PATH to render with)")
+        return 1
+
+    status = 0
+    with tempfile.TemporaryDirectory(prefix="heliograph-layout-") as scratch:
+        page = build_page(stripped, stub, BATTERY_STATE, ASSERT_JS)
+        for width in WIDTHS:
+            verdict = render(chrome, page, width, scratch, str(width))
+            status |= report(f"dashboard layout @{width}px", verdict)
+
+        for label, soc, power, wanted, unwanted in BATTERY_CASES:
+            # The DOM itself is the subject here, so the assertions read it as text rather than
+            # measuring it. Rendered at one comfortable width: these are semantics, and running
+            # them at five widths would only make a failure five times as loud.
+            js = (
+                "(function(){\n"
+                "const fail=[];const say=m=>fail.push(m);\n"
+                "let tries=0;const tick=setInterval(()=>{\n"
+                "  if(document.querySelector('.soc')||++tries>60){clearInterval(tick);\n"
+                "    const c=[...document.querySelectorAll('.card')].find(x=>x.querySelector('.soc'));\n"
+                "    const h=c?c.innerHTML:'';\n"
+                "    if(!c)say('no battery card rendered');\n"
+                f"    for(const w of {wanted!r}) if(!h.includes(w)) say('missing: '+w);\n"
+                f"    for(const w of {unwanted!r}) if(h.includes(w)) say('present but must not be: '+w);\n"
+                "    document.title=fail.length?'LAYOUT-FAIL '+fail.join(' || '):'LAYOUT-OK';}\n"
+                "},25);})();"
+            )
+            page = build_page(stripped, stub, f"{{soc:{soc},power:{power}}}", js)
+            verdict = render(chrome, page, 1000, scratch, label)
+            status |= report(f"battery {label}", verdict)
+
+        # The tab that takes input rather than only showing it.
+        page = build_page(stripped, stub, BATTERY_STATE, INVERTERS_JS)
+        verdict = render(chrome, page, 1000, scratch, "inverters")
+        status |= report("inverters tab interaction", verdict)
+
+        # And the state every owner passes through exactly once, on a different stub: a bridge
+        # that has just been provisioned and has never been told what it is wired to.
+        fresh = (ROOT / "tools" / "fresh_bridge.js").read_text(encoding="utf-8")
+        page = build_web.inject_before_script(stripped, fresh)
+        page = page.replace("</body>", f"<script>{FRESH_BRIDGE_JS}</script></body>", 1)
+        verdict = render(chrome, page, 1000, scratch, "fresh")
+        status |= report("first run, nothing configured", verdict)
+
+        # The mirror image, and the reason the config alone is not the question: driver.id is
+        # equally empty here, but the inverter it auto-picked is answering.
+        auto = (ROOT / "tools" / "autopick_bridge.js").read_text(encoding="utf-8")
+        page = build_web.inject_before_script(stripped, auto)
+        page = page.replace("</body>", f"<script>{AUTOPICK_JS}</script></body>", 1)
+        verdict = render(chrome, page, 1000, scratch, "autopick")
+        status |= report("auto-picked driver, answering", verdict)
+
+        # Data keeps moving; the page around it does not get rebuilt.
+        page = build_page(stripped, stub, BATTERY_STATE, BRIDGE_JS)
+        verdict = render(chrome, page, 1000, scratch, "bridge")
+        status |= report("bridge tab keeps what you typed", verdict)
+
+        page = build_page(stripped, stub, BATTERY_STATE, HEALTH_JS)
+        verdict = render(chrome, page, 1000, scratch, "health")
+        status |= report("health keeps your place in the log", verdict)
+
+        page = build_page(stripped, stub, BATTERY_STATE, INTEGRATIONS_JS)
+        verdict = render(chrome, page, 1000, scratch, "int")
+        status |= report("integrations still reports what changed", verdict)
+
+        page = build_page(stripped, stub, BATTERY_STATE, SAVE_JS)
+        verdict = render(chrome, page, 1000, scratch, "save")
+        status |= report("a save still says it saved", verdict)
+
+        for case, label in (
+            ("http", "plain HTTP, no clipboard API"),
+            ("https", "a secure context"),
+            ("denied", "a secure context that refuses the write"),
+            ("noexec", "plain HTTP where the copy returns false"),
+            ("throws", "plain HTTP where the copy throws"),
+            ("shim", "a clipboard shim whose writeText throws"),
+            ("repeat", "plain HTTP, clicked twice in quick succession"),
+        ):
+            page = build_page(stripped, stub, BATTERY_STATE, copy_js(case))
+            verdict = render(chrome, page, 1000, scratch, f"copy-{case}")
+            status |= report(f"copy buttons work on {label}", verdict)
+
+        # The one device on this fleet whose id came off the bus rather than out of a config.
+        hostile = stub.replace(
+            "'eversolar_legacy-EU00T112345678'",
+            '"eversolar_legacy-' + HOSTILE_SERIAL + '"',
+        ).replace("'EU00T112345678'", '"' + HOSTILE_SERIAL + '"')
+        if "__pwned" not in hostile:
+            print(
+                "hostile serial: FAIL (the stub no longer carries the id this substitutes)"
+            )
+            status |= 1
+        else:
+            js = HOSTILE_SERIAL_JS.replace("__PAYLOAD__", json.dumps(HOSTILE_SERIAL))
+            page = build_page(stripped, hostile, BATTERY_STATE, js)
+            verdict = render(chrome, page, 1000, scratch, "hostile")
+            status |= report("a hostile serial number cannot run script", verdict)
+
+    # A verdict, for the same reason check_web_js.py grew one: a failing check prints its
+    # own FAIL line and then the failure detail, and every check AFTER it prints OK -- so any
+    # tail of this output reads as green. That is not hypothetical in either tool. It was
+    # read as green here on 2026-08-29, on a branch whose whole point was that a gate which
+    # cannot fail is worse than no gate.
+    print(f"RESULT: {'PASS' if status == 0 else 'FAIL'}")
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

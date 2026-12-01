@@ -1,0 +1,61 @@
+# --- Build output ---------------------------------------------------------------
+.pio/
+.cache/
+compile_commands.json
+build/
+build_cmake/
+build-rpi/
+build-rpi-test/
+dist/
+
+# Generated at build time by tools/gen_profiles.py from profiles/*/*.toml. Never
+# commit it: the TOML files are the source of truth, and a stale generated copy
+# in the tree is exactly the drift the codegen exists to prevent.
+profiles_generated.cpp
+
+# Generated at build time by tools/build_web.py from src/web/assets/*.h: the same page with
+# the comments removed and gzipped. Same rule -- the authored header is the source of truth.
+src/web/assets/generated/
+
+# --- Local configuration --------------------------------------------------------
+# PlatformIO's conventional per-user override file (upload ports, local flags).
+# Anything in it is machine-specific by definition.
+platformio_override.ini
+
+# --- Editors and IDEs -----------------------------------------------------------
+# .vscode/extensions.json IS committed (recommended extensions); the rest is local.
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
+
+# --- Operating system junk ------------------------------------------------------
+.DS_Store
+._*
+Thumbs.db
+desktop.ini
+
+# --- Python tooling -------------------------------------------------------------
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+
+# --- Local scratch --------------------------------------------------------------
+*.log
+.ui_stub.html
+.dummy
+dist/
+site/
+# Accessibility-audit workspace: scan output, screenshots, agent findings and the report. A local
+# working copy that a re-audit diffs against, not something to review in a PR.
+.a11y-audit/
+.phase0_logs/
+
+# --- Not part of the public repo ------------------------------------------------
+# Internal phase tracker (personal planning, test evidence).
+docs/implementation-plan.md

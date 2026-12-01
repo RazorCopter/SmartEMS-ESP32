@@ -1,0 +1,846 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+#
+# Syntax-checks the JavaScript embedded in the web asset headers with `node --check`.
+#
+# The pages ship as C++ string literals, so a JS syntax error survives compilation and only
+# surfaces as a silently broken page on the device. This extracts every <script> block and
+# lets node parse it; run locally before flashing and in CI on every push.
+
+import json
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+ASSETS = [
+    "src/web/assets/index_html.h",
+    "src/web/assets/setup_html.h",
+]
+
+
+def main() -> int:
+    root = pathlib.Path(__file__).resolve().parent.parent
+    status = 0
+    # One scratch directory for the whole run, removed on the way out. The previous form used
+    # NamedTemporaryFile(delete=False) and never unlinked, so every local run and every CI run
+    # left a .js file behind in the system temp directory.
+    with tempfile.TemporaryDirectory(prefix="heliograph-js-") as scratch:
+        for name in ASSETS:
+            source = (root / name).read_text()
+            status |= check_no_code_in_handlers(name, source)
+            scripts = re.findall(r"<script>(.*?)</script>", source, re.S)
+            if not scripts:
+                print(f"{name}: FAIL (no <script> blocks found)")
+                status = 1
+                continue
+            path = pathlib.Path(scratch) / (pathlib.Path(name).stem + ".js")
+            path.write_text("\n".join(scripts))
+            try:
+                result = subprocess.run(
+                    ["node", "--check", str(path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            except FileNotFoundError:
+                # Without this the script dies on a bare traceback that names no cause. The
+                # check is genuinely unrunnable, so say which tool is missing and fail --
+                # skipping silently would report a clean tree that was never parsed.
+                print(
+                    "FAIL: node is not on PATH; install Node.js to syntax-check the web assets"
+                )
+                print("RESULT: FAIL")
+                return 1
+            print(f"{name}: {'OK' if result.returncode == 0 else 'FAIL'}")
+            if result.returncode != 0:
+                print(result.stderr)
+                status = 1
+                continue
+            if name.endswith("index_html.h"):
+                script = path.read_text()
+                status |= check_version_compare(script, scratch)
+                status |= check_auth_prompt_reentrancy(script, scratch)
+                status |= check_auth_fetch_race(script, scratch)
+                status |= check_diag_single_flight(script, scratch)
+                status |= check_sse_lifecycle(script, scratch)
+                status |= check_state_event_gate(script, scratch)
+                status |= check_bridge_clock(script, scratch)
+                status |= check_fleet_mode(script, scratch)
+                status |= check_address_collision(script, scratch)
+    # A final verdict, because the per-check lines are not the last thing printed: a failing
+    # check dumps node's stderr after its own FAIL line, and any tail of this output then shows
+    # a later check's OK. That is not hypothetical -- a real failure was read as green that way
+    # (2026-07-29). check_layering.sh has always ended with a verdict; this now does too.
+    print(f"RESULT: {'PASS' if status == 0 else 'FAIL'}")
+    return status
+
+
+# An inline event handler is COMPILED AS JAVASCRIPT, and the browser HTML-decodes the attribute
+# value before that happens. So esc() -- which is correct everywhere else on these pages -- does
+# not protect a handler: it turns an apostrophe into &#39;, the parser turns it back into an
+# apostrophe, and the string the handler was building closes early.
+#
+# That was live. A device id is driverId + '-' + the serial number the inverter reports over
+# RS485, and the only filter on those bytes is "printable ASCII", which includes the apostrophe.
+# A device supplying a crafted serial got script into the admin's authenticated session, where
+# sessionStorage holds the Basic-auth token.
+#
+# The fix was to move every interpolated value into a data-* attribute read back with
+# getAttribute. This check keeps it that way. It is deliberately shape-based rather than
+# taint-based: proving a given value is safe means reading code, and the pages are re-authored
+# from a design tool often enough that "someone will notice" is not a control. No exceptions --
+# a handler that needs a value takes it from data-*.
+# Matches any on-word, MINUS the handful that are not handlers, rather than an allowlist of
+# event names. Review showed why: an allowlist has to be exhaustive to work, and the first
+# version of it was missing onbeforetoggle, onmessageerror, onanimationcancel, onbeforematch,
+# oncontextlost, onrejectionhandled, ontransitionrun and the SVG SMIL handlers -- so the exact
+# original vulnerability, written with any of those, passed. HTML keeps adding events; this
+# denylist has one entry today (`online=${f.online}` in a template literal) and does not grow
+# when the platform does.
+#
+# A false positive here is a loud CI failure on a pull request; a false negative is script
+# running in someone's session. Given the choice, be loud.
+NOT_HANDLERS = {"online"}
+
+# The `-` in the lookbehind keeps a custom attribute like data-onclick out; the rest keeps JS
+# property assignment out -- `dlg.onclose=()=>{...}` assigns a function object and compiles no
+# string, so it is not this defect.
+HANDLER_ATTR = re.compile(
+    r'(?<![-.\w$])(on[a-z]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>]+))',
+    re.IGNORECASE,
+)
+
+# What makes a handler value UNSAFE is that some of it is computed. `${` and a backtick are how
+# this page normally does that; the rest are the ways review demonstrated round it.
+#
+# This cannot be exhaustive and is not the real defence. A shape check can always be evaded by
+# building the same string another way -- review did exactly that with Array.join(). It is here
+# to fail fast, in a second, on the form anyone would actually write. The defence that does not
+# depend on how the source is spelled is in check_dashboard_layout.py, which renders the page
+# with a hostile device serial and asserts no on* attribute in the DOM carries it.
+DYNAMIC = re.compile(
+    r"\$\{"  # template interpolation, how this page normally builds a value
+    r"|`"  # a nested template literal
+    r"|['\"]\s*\+|\+\s*['\"]"  # concatenation -- next to a quote, so /search?q=solar+panel
+    #                            stays legal: a static URL is not a built value
+    r"|\.join\s*\(|\.concat\s*\(|String\.raw"  # the ways review got round the above
+)
+
+
+def check_no_code_in_handlers(name, source):
+    hits = []
+    for m in HANDLER_ATTR.finditer(source):
+        if m.group(1).lower() in NOT_HANDLERS:
+            continue
+        quoted = m.group(2) if m.group(2) is not None else m.group(3)
+        if quoted is None:
+            why = "the value is not quoted"
+        elif DYNAMIC.search(quoted):
+            why = "the value is built rather than literal"
+        else:
+            continue
+        line = source.count("\n", 0, m.start()) + 1
+        hits.append((line, why + ": " + m.group(0).strip()[:90]))
+    print(
+        f"{name}: inline handlers carry no interpolation: {'OK' if not hits else 'FAIL'}"
+    )
+    for n, text in hits:
+        print(f"  {name}:{n}: {text}")
+    if hits:
+        print(
+            "  An on* attribute is compiled as JS after the browser HTML-decodes it, so esc()"
+        )
+        print(
+            "  does not make an interpolated value safe there. Put the value in a data-*"
+        )
+        print(
+            "  attribute and read it with getAttribute in the delegated click handler."
+        )
+        return 1
+    return 0
+
+
+# The version comparison decides whether anyone is ever told an update exists, and every way
+# it can be wrong is quiet: compare as strings and "0.9.0" sorts above "0.14.0", so the page
+# nags forever about a downgrade; mishandle the build stamp the firmware appends to its own
+# version and it never fires at all. Neither surfaces as an error.
+#
+# It lives only in the page -- the firmware has no use for it -- so this is where it gets
+# tested. The two functions stand alone and reference nothing else on the page, which is what
+# makes running them in isolation honest rather than a re-implementation.
+VERSION_CASES = [
+    # (current, candidate, expected isNewer)
+    ("0.9.0", "0.14.0", True),  # the trap: as text, "0.9.0" sorts higher
+    ("0.14.0", "0.9.0", False),
+    ("0.14.0", "0.14.1", True),
+    ("0.14.0", "1.0.0", True),
+    ("0.14.0", "0.14.0", False),
+    # What the bridge actually reports about itself, stamp and all.
+    ("0.14.0 (Jul 26 2026 17:31:45)", "0.15.0", True),
+    ("0.14.0 (Jul 26 2026 17:31:45)", "0.14.0", False),
+    ("0.14.0 (Jul 26 2026 17:31:45)", "v0.14.0", False),
+    # A feed replaced by something else -- an error page, a captive portal -- says nothing
+    # rather than something nobody can trust.
+    ("0.14.0", "latest", False),
+    ("0.14.0", "", False),
+    ("", "0.15.0", False),
+    ("0.14.0", "<!DOCTYPE html>", False),
+    # A four-part scheme is not one we understand; reading it as three would make x.y.z.4 and
+    # x.y.z.5 compare equal.
+    ("1.2.3.4", "1.2.3.5", False),
+]
+
+
+def extract_function(source, name):
+    """Pulls one top-level `function name(...){...}` out by brace matching.
+
+    Keeps an `async` prefix when there is one -- without it the extracted body still contains
+    `await` and node refuses to parse it, which would read as "the check is broken" rather than
+    "the function is async".
+    """
+    start = source.find(f"async function {name}(")
+    if start < 0:
+        start = source.find(f"function {name}(")
+    if start < 0:
+        return None
+    # Walk the PARAMETER LIST to its closing paren first, then take the brace after it.
+    # Starting the brace match at the first `{` after the name is wrong for a default argument
+    # that is an object: `authFetch(url,opts={})` closed depth on the `}` of `{}` and returned
+    # a function cut off at its own signature, which node then reported as a syntax error two
+    # lines further down -- reading as "the page is broken" rather than "the extractor is".
+    depth = 0
+    body_start = None
+    for i in range(source.index("(", start), len(source)):
+        if source[i] == "(":
+            depth += 1
+        elif source[i] == ")":
+            depth -= 1
+            if depth == 0:
+                body_start = source.index("{", i)
+                break
+    if body_start is None:
+        return None
+    depth = 0
+    for i in range(body_start, len(source)):
+        if source[i] == "{":
+            depth += 1
+        elif source[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start : i + 1]
+    return None
+
+
+def run_node(label, filename, harness, scratch):
+    """Run a JS harness under node; print "<label>: OK|FAIL" and return 0/1."""
+    path = pathlib.Path(scratch) / filename
+    path.write_text(harness)
+    result = subprocess.run(
+        ["node", str(path)], capture_output=True, text=True, check=False
+    )
+    print(f"{label}: {'OK' if result.returncode == 0 else 'FAIL'}")
+    if result.returncode != 0:
+        print(result.stdout + result.stderr)
+        return 1
+    return 0
+
+
+def check_version_compare(script, scratch):
+    parts = []
+    for fn in ("semver", "isNewer"):
+        body = extract_function(script, fn)
+        if body is None:
+            print(f"FAIL: {fn}() not found in index_html.h; this check needs updating")
+            return 1
+        parts.append(body)
+    cases = json.dumps(VERSION_CASES)
+    harness = (
+        "\n".join(parts)
+        + f"""
+let bad = 0;
+for (const [current, candidate, want] of {cases}) {{
+  const got = isNewer(current, candidate);
+  if (got !== want) {{
+    console.error(`isNewer(${{JSON.stringify(current)}}, ${{JSON.stringify(candidate)}}) = ${{got}}, want ${{want}}`);
+    bad++;
+  }}
+}}
+process.exit(bad === 0 ? 0 : 1);
+"""
+    )
+    return run_node("version comparison", "version_compare.js", harness, scratch)
+
+
+def check_fleet_mode(script, scratch):
+    """One answer to "is this a fleet?", for the headline and for the chart under it.
+
+    It used to be answered three times in three places, and one of them differed: the sparkline
+    picked its source by `devices.length > 1` while the header and the hero used
+    devices_configured. A bridge with two inverters configured and one not yet answering then
+    charted a single inverter's output under a heading reading "all inverters stacked" -- and
+    when the second one started replying, the series switched source mid-curve and drew a step
+    that never happened.
+
+    Silent while it lasts, because with one answering device the fleet total and that device's
+    own reading are the same number. That is what makes it worth a test rather than a comment.
+    """
+    body = extract_function(script, "isFleet")
+    if body is None:
+        print("FAIL: isFleet() not found in index_html.h; this check needs updating")
+        return 1
+    cases = json.dumps(
+        [
+            # (label, status payload, expected)
+            [
+                "one inverter, answering",
+                {
+                    "bridge": {"devices_configured": 1},
+                    "devices": [{}],
+                    "totals": {"devices_polled": 1},
+                },
+                False,
+            ],
+            [
+                "two configured, both polled",
+                {
+                    "bridge": {"devices_configured": 2},
+                    "devices": [{}, {}],
+                    "totals": {"devices_polled": 2},
+                },
+                True,
+            ],
+            # THE case. Configured for two, only one in the array: still a fleet, because the
+            # screen says so.
+            [
+                "two configured, one started",
+                {
+                    "bridge": {"devices_configured": 2},
+                    "devices": [{}],
+                    "totals": {"devices_polled": 1},
+                },
+                True,
+            ],
+            [
+                "two configured, none answering yet",
+                {"bridge": {"devices_configured": 2}, "devices": [], "totals": {}},
+                True,
+            ],
+            # Older or partial payloads must not flip the layout by omission.
+            [
+                "no configured count, two devices",
+                {"bridge": {}, "devices": [{}, {}], "totals": {"devices_polled": 2}},
+                True,
+            ],
+            [
+                "no totals, one device",
+                {"bridge": {}, "devices": [{}], "totals": {}},
+                False,
+            ],
+            ["empty payload", {}, False],
+        ]
+    )
+    harness = (
+        body
+        + f"""
+let bad = 0;
+for (const [label, payload, want] of {cases}) {{
+  const got = isFleet(payload);
+  if (got !== want) {{ console.error(`${{label}}: isFleet = ${{got}}, want ${{want}}`); bad++; }}
+}}
+process.exit(bad === 0 ? 0 : 1);
+"""
+    )
+    return run_node("fleet mode", "fleet_mode.js", harness, scratch)
+
+
+def check_address_collision(script, scratch):
+    """Two inverters answering to the same address are caught, whichever drivers they use.
+
+    There is ONE RS485 bus. The check keyed on driver+address, so it only ever noticed a
+    collision between two units of the same make -- while this firmware ships two Modbus
+    drivers (modbus_profile and sunspec) whose units share the numbering. The most likely real
+    collision walked straight past the card built to report it.
+
+    Both directions matter. A protocol that does not address this way -- AA55 finds a device by
+    serial number and declares no unit_id -- must not be dragged into a collision it cannot
+    have, or the card cries wolf on a perfectly good bus.
+    """
+    # addressProblem leans on both of these now: an address is the stored option OR the driver's
+    # declared default, and resolving only the first is the blind spot this check exists to keep
+    # closed. Pulled in rather than stubbed, so the test exercises the real resolution.
+    parts = []
+    for fn in ("addressOptionOf", "addressOf", "canShare", "addressProblem"):
+        piece = extract_function(script, fn)
+        if piece is None:
+            print(f"FAIL: {fn}() not found in index_html.h; this check needs updating")
+            return 1
+        parts.append(piece)
+    body = "\n".join(parts)
+    harness = (
+        """
+// Only what addressProblem reads. `sunspec` and `modbus_profile` both declare unit_id;
+// `eversolar_legacy` declares none, which is what makes it the false-positive case.
+const drivers = {drivers:[
+  {id:'modbus_profile', options:[{key:'unit_id', display_name:'Modbus unit id', default_value:'1'}]},
+  {id:'sunspec',        options:[{key:'unit_id', display_name:'Modbus unit id', default_value:'1'}]},
+  // Declares an address with a default of 16, exactly as the real descriptor does. An empty
+  // options list here would have made the fallback untestable.
+  {id:'eversolar_legacy', options:[{key:'address', display_name:'Assigned bus address', default_value:'16'}]},
+  // The one that answers NO. addressProblem() refuses a SECOND row of it whatever the addresses
+  // say, because planDevices() skips that row at boot whatever the addresses say.
+  {id:'solax_x1', supports_multiple_devices:false,
+   options:[{key:'address', display_name:'Assigned bus address', default_value:'10'}]},
+]};
+const cfg = {driver:{}, additional_devices:[]};
+"""
+        + body
+        + r"""
+let bad = 0;
+const check = (label, body, wantCollision) => {
+  const got = addressProblem(body);
+  const isCollision = !!got && got.includes('same address');
+  if (isCollision !== wantCollision) {
+    console.error(`${label}: got ${JSON.stringify(got)}, wanted ${wantCollision ? 'a collision' : 'no collision'}`);
+    bad++;
+  }
+};
+
+// THE case this was blind to: the primary stores NOTHING and answers at its declared default,
+// which is how a bridge configured through the wizard looks. Typing that number into an extra by
+// hand was accepted, and the two then collided on the bus.
+check('primary at its default + extra typed to match', {
+  driver:{id:'modbus_profile', options:{}},
+  additional_devices:[{driver_id:'modbus_profile', options:{unit_id:'1'}}]}, true);
+
+// And across two drivers, since the bus does not care which one is polling.
+check('eversolar primary at default 16 + modbus@16', {
+  driver:{id:'eversolar_legacy', options:{}},
+  additional_devices:[{driver_id:'modbus_profile', options:{unit_id:'16'}}]}, true);
+
+// Two different Modbus drivers, one bus, one address.
+check('modbus@2 + sunspec@2', {
+  driver:{id:'modbus_profile', options:{unit_id:'2'}},
+  additional_devices:[{driver_id:'sunspec', options:{unit_id:'2'}}]}, true);
+
+// Same make, same address -- caught before this change too.
+check('modbus@2 + modbus@2', {
+  driver:{id:'modbus_profile', options:{unit_id:'2'}},
+  additional_devices:[{driver_id:'modbus_profile', options:{unit_id:'2'}}]}, true);
+
+// Distinct addresses are fine, across drivers and within one.
+check('modbus@2 + sunspec@3', {
+  driver:{id:'modbus_profile', options:{unit_id:'2'}},
+  additional_devices:[{driver_id:'sunspec', options:{unit_id:'3'}}]}, false);
+
+// A driver with no address option cannot collide with one that has an address.
+check('eversolar + modbus@2', {
+  driver:{id:'eversolar_legacy', options:{}},
+  additional_devices:[{driver_id:'modbus_profile', options:{unit_id:'2'}}]}, false);
+
+// Two of them, neither storing an address -- so BOTH answer at the declared default of 16, and
+// that is a real collision on a real bus. This case expected "no collision" until the check
+// learned to resolve defaults, which is exactly the misconfiguration it could not see.
+check('eversolar + eversolar, both at the default', {
+  driver:{id:'eversolar_legacy', options:{}},
+  additional_devices:[{driver_id:'eversolar_legacy', options:{}}]}, true);
+
+// An empty field is not address "": the firmware falls back to the declared default, so two
+// blanks are two devices on the SAME default. Also flipped by resolving defaults, and for the
+// better -- leaving both blank is a bus where nothing answers, which is worth being told.
+check('two blank addresses fall back to the same default', {
+  driver:{id:'modbus_profile', options:{unit_id:''}},
+  additional_devices:[{driver_id:'sunspec', options:{unit_id:''}}]}, true);
+
+// Whitespace is not a different address.
+check('modbus@2 + sunspec@" 2 "', {
+  driver:{id:'modbus_profile', options:{unit_id:'2'}},
+  additional_devices:[{driver_id:'sunspec', options:{unit_id:' 2 '}}]}, true);
+
+// A driver that polls one device per bridge. Distinct addresses do not save it: planDevices()
+// refuses the second row at boot regardless, so saying "no problem" here would be the page
+// blessing a row that cannot start.
+const excl = (label, body, want) => {
+  const got = addressProblem(body);
+  const said = !!got && got.includes('one device per bridge');
+  if (said !== want) {
+    console.error(`${label}: got ${JSON.stringify(got)}, wanted ${want ? 'a refusal' : 'none'}`);
+    bad++;
+  }
+};
+excl('two solax rows on different addresses', {
+  driver:{id:'solax_x1', options:{address:'10'}},
+  additional_devices:[{driver_id:'solax_x1', options:{address:'11'}}]}, true);
+// One of it is the ordinary case and must stay allowed, or the driver is unusable.
+excl('one solax row', {
+  driver:{id:'solax_x1', options:{address:'10'}}, additional_devices:[]}, false);
+// And it must not spill onto drivers that can share.
+excl('two modbus_profile rows', {
+  driver:{id:'modbus_profile', options:{unit_id:'2'}},
+  additional_devices:[{driver_id:'modbus_profile', options:{unit_id:'3'}}]}, false);
+// A driver that omits the field -- an older bridge, or any driver added before it existed.
+// The benefit of the doubt is the documented default.
+excl('a driver that says nothing either way', {
+  driver:{id:'eversolar_legacy', options:{address:'16'}},
+  additional_devices:[{driver_id:'eversolar_legacy', options:{address:'17'}}]}, false);
+
+process.exit(bad === 0 ? 0 : 1);
+"""
+    )
+    return run_node("address collision", "address_collision.js", harness, scratch)
+
+
+def check_auth_prompt_reentrancy(script, scratch):
+    """A second askAuth() while one is open must not disturb what is being typed.
+
+    refresh() runs on a 5 s timer and several tabs call authFetch from it, so a second prompt
+    IS requested while the first is still open -- that is normal operation, not an edge case.
+    Until 0.15.2 the second call reset the username field and blanked the password field, so
+    on the Logs tab the box emptied itself every five seconds and could not be filled in at
+    all (reported from hardware 2026-07-26). Asserted here rather than left to review because
+    the failure needs a stopwatch and an unauthenticated session to see by hand.
+    """
+    body = extract_function(script, "askAuth")
+    if body is None:
+        print("FAIL: askAuth() not found in index_html.h; this check needs updating")
+        return 1
+    harness = f"""
+// Minimal DOM: only what askAuth touches.
+const els = {{
+  '#authdlg': {{returnValue:'', onclose:null, open:false,
+                showModal(){{ if(this.open) throw new Error('InvalidStateError'); this.open=true }},
+                close(v){{ this.open=false; this.returnValue=v; this.onclose && this.onclose() }}}},
+  '#authpw': {{value:'', attrs:{{}},
+               setAttribute(k,v){{ this.attrs[k]=String(v) }}, removeAttribute(k){{ delete this.attrs[k] }}}},
+  '#authu': {{value:''}},
+  // The error line is hidden by a class, not by an inline style. It needs a real enough
+  // classList that a missing method is a failure here rather than a TypeError thrown inside
+  // the promise executor -- which is how this check first reported the rename: three
+  // assertions failed at once and none of them named the cause.
+  '#autherr': {{hidden:true,
+                classList:{{add(c){{ els['#autherr'].hidden = c==='hide' }},
+                           remove(c){{ if(c==='hide') els['#autherr'].hidden=false }},
+                           toggle(c,on){{ if(c==='hide') els['#autherr'].hidden=!!on }}}}}},
+}};
+const $ = s => els[s];
+const store = {{}};
+const sessionStorage = {{getItem:k=>k in store?store[k]:null, setItem:(k,v)=>{{store[k]=v}},
+                         removeItem:k=>{{delete store[k]}}}};
+const btoa = s => Buffer.from(s, 'binary').toString('base64');
+let authPrompt = null;
+{body}
+
+let bad = 0;
+const fail = m => {{ console.error(m); bad++; }};
+
+(async () => {{
+  const first = askAuth(false);
+  await null;                       // let the prompt open
+  if ('aria-describedby' in $('#authpw').attrs) fail('a first sign-in is described by the "not accepted" error');
+  // The user starts typing.
+  $('#authu').value = 'beheerder';
+  $('#authpw').value = 'halfway-typed';
+
+  // The 5 s refresh fires while they are mid-word.
+  const second = askAuth(false);
+  await null;
+
+  if ($('#authpw').value !== 'halfway-typed') fail('password field was wiped by a second askAuth');
+  if ($('#authu').value !== 'beheerder') fail('username field was reset by a second askAuth');
+  if (!$('#authdlg').open) fail('dialog was closed by a second askAuth');
+
+  // A third, this time signalling a refusal: allowed to show the error, not to touch the fields.
+  askAuth(true);
+  await null;
+  if ($('#authpw').value !== 'halfway-typed') fail('retry=true wiped the password field');
+  if ($('#autherr').hidden) fail('a refusal arriving while the dialog is open said nothing');
+  // The field points at the error only while the error shows: a description is read even from a
+  // hidden element.
+  if ($('#authpw').attrs['aria-describedby'] !== 'autherr') fail('the refusal is not tied to the password field');
+
+  // Finishing the dialog must resolve EVERY waiter, not only the last one.
+  $('#authdlg').close('ok');
+  const results = await Promise.all([first, second]);
+  if (!results.every(r => r === true)) fail('not every caller received the answer: ' + JSON.stringify(results));
+  if (store['hg_auth'] !== btoa('beheerder:halfway-typed')) fail('wrong credentials stored: ' + store['hg_auth']);
+
+  // And the guard must release, so a later 401 can prompt again.
+  const later = askAuth(false);
+  await null;
+  if (!$('#authdlg').open) fail('a later askAuth did not reopen the dialog');
+  $('#authdlg').close('');
+  await later;
+
+  process.exit(bad === 0 ? 0 : 1);
+}})();
+"""
+    return run_node("auth prompt re-entrancy", "auth_prompt.js", harness, scratch)
+
+
+def check_auth_fetch_race(script, scratch):
+    """A late 401 must not throw away credentials another caller just got accepted.
+
+    Same root cause as the prompt bug: several tabs call authFetch from one 5 s refresh, so two
+    requests can be in flight carrying the same stale credentials. The first 401 prompts, the
+    password is accepted and stored -- and the second 401, arriving after, used to clear it and
+    prompt again. To the user that is "I just signed in and it forgot".
+    """
+    parts = []
+    for fn in ("authFetch", "askAuth"):
+        body = extract_function(script, fn)
+        if body is None:
+            print(f"FAIL: {fn}() not found in index_html.h; this check needs updating")
+            return 1
+        parts.append(body)
+    harness = (
+        """
+const store = {};
+const sessionStorage = {getItem:k=>k in store?store[k]:null, setItem:(k,v)=>{store[k]=v},
+                        removeItem:k=>{delete store[k]}};
+const authHeader = () => store['hg_auth'] ? {'Authorization':'Basic '+store['hg_auth']} : {};
+const clearAuth = () => { delete store['hg_auth'] };
+const rememberUser = () => {};
+const authCancelled = () => ({ok:false,status:0,cancelled:true});
+const btoa = s => Buffer.from(s, 'binary').toString('base64');
+let authPrompt = null;
+let prompts = 0;
+
+// The dialog is not exercised here; askAuth is replaced so the race is the only variable.
+const realAskAuth = null;
+"""
+        + parts[0]
+        + """
+async function askAuth(retry){ prompts++; store['hg_auth'] = 'GOOD'; return true; }
+
+// 401 for anything that is not the good token; 200 once it is.
+let served = [];
+const fetch = async (url, opts) => {
+  const auth = (opts.headers||{})['Authorization'] || '';
+  served.push(auth);
+  return {status: auth === 'Basic GOOD' ? 200 : 401, ok: auth === 'Basic GOOD'};
+};
+
+let bad = 0;
+const fail = m => { console.error(m); bad++; };
+
+(async () => {
+  // Both callers start with the same stale credentials, exactly as two tabs on one refresh do.
+  store['hg_auth'] = 'STALE';
+  const [a, b] = await Promise.all([authFetch('/api/v1/logs'), authFetch('/api/v1/diagnostics')]);
+
+  if (!a.ok || !b.ok) fail(`both callers should end up authorised, got ${a.status} and ${b.status}`);
+  if (store['hg_auth'] !== 'GOOD') fail('the accepted credentials were cleared again: ' + store['hg_auth']);
+  if (prompts !== 1) fail(`the user was asked ${prompts} times; once is enough`);
+
+  process.exit(bad === 0 ? 0 : 1);
+})();
+"""
+    )
+    return run_node("auth fetch race", "auth_fetch_race.js", harness, scratch)
+
+
+def check_diag_single_flight(script, scratch):
+    """Two callers asking for /diagnostics at once share one request.
+
+    The first refresh starts it without waiting, and the Health tab awaits it when stale, so a
+    first load that lands on Health used to send it twice. A failed request must clear the
+    in-flight slot too, or the page never asks again.
+    """
+    body = extract_function(script, "loadDiag")
+    if body is None:
+        print("FAIL: loadDiag() not found in index_html.h; this check needs updating")
+        return 1
+    harness = (
+        "let diag = null, diagAt = 0, diagP = null, sent = 0, fails = false;\n"
+        "const getJson = () => { sent++; return fails ? Promise.reject(new Error('x'))"
+        " : Promise.resolve({n: sent}); };\n"
+        + body
+        + """
+let bad = 0;
+const fail = m => { console.error(m); bad++; };
+(async () => {
+  await Promise.all([loadDiag(), loadDiag()]);
+  if (sent !== 1) fail(`two concurrent callers sent ${sent} requests, want 1`);
+  if (!diag) fail('diag not set after the shared request');
+  await loadDiag();
+  if (sent !== 2) fail(`a later call should send again, sent ${sent}`);
+  fails = true;
+  await loadDiag();
+  fails = false;
+  await loadDiag();
+  if (sent !== 4) fail(`a failed request left the slot taken: sent ${sent}`);
+  process.exit(bad === 0 ? 0 : 1);
+})();
+"""
+    )
+    return run_node(
+        "diagnostics single flight", "diag_single_flight.js", harness, scratch
+    )
+
+
+def check_sse_lifecycle(script, scratch):
+    """A hidden tab holds no SSE stream, a visible one holds exactly one, and retries back off.
+
+    The bridge serves four SSE clients. A tab left in the background kept its slot and fetched
+    /status every second for days; four of them locked every later visitor out of the stream.
+    And a retry that fires after the tab already reconnected must not open a second stream.
+    """
+    parts = []
+    for fn in ("connect", "retryConnect", "onVisibility"):
+        body = extract_function(script, fn)
+        if body is None:
+            print(f"FAIL: {fn}() not found in index_html.h; this check needs updating")
+            return 1
+        parts.append(body)
+    harness = (
+        """
+const document = {hidden: false};
+let es = null, lastEvent = 0, sseRetry = 0, refreshes = 0;
+const refresh = () => { refreshes++; };
+const open = [];
+class EventSource {
+  constructor(url) { this.closed = false; this.l = {}; open.push(this); }
+  addEventListener(k, f) { this.l[k] = f; }
+  close() { this.closed = true; }
+}
+const timers = [];
+const setTimeout = (f, ms) => { timers.push({f, ms}); };
+const live = () => open.filter(e => !e.closed).length;
+"""
+        + "\n".join(parts)
+        + """
+let bad = 0;
+const fail = m => { console.error(m); bad++; };
+
+connect();
+if (live() !== 1) fail(`visible page should hold one stream, holds ${live()}`);
+connect();
+if (live() !== 1) fail(`a second connect() opened another stream: ${live()}`);
+
+document.hidden = true; onVisibility();
+if (live() !== 0) fail(`hidden tab still holds ${live()} stream(s)`);
+connect();
+if (live() !== 0) fail('a retry firing while hidden opened a stream');
+
+document.hidden = false; const r0 = refreshes; onVisibility();
+if (live() !== 1) fail(`back to visible should hold one stream, holds ${live()}`);
+if (refreshes !== r0 + 1) fail('back to visible should refresh at once');
+
+// Errors back off: 5-10 s, then 10-20 s, ... capped at 60 s.
+const delays = [];
+for (let i = 0; i < 6; i++) {
+  open[open.length - 1].onerror();
+  delays.push(timers.pop().ms);
+  connect();
+}
+if (live() !== 1) fail(`after retries there should be one stream, holds ${live()}`);
+if (!(delays[0] >= 5000 && delays[0] <= 10000)) fail(`first retry ${delays[0]} ms, want 5-10 s`);
+if (!(delays[1] >= 10000)) fail(`second retry ${delays[1]} ms did not back off`);
+if (delays.some(d => d > 60000)) fail(`a retry exceeded 60 s: ${delays}`);
+
+// A successful open resets the backoff.
+open[open.length - 1].l.open();
+open[open.length - 1].onerror();
+const reset = timers.pop().ms;
+if (reset > 10000) fail(`backoff not reset after open: ${reset} ms`);
+
+// An error on a stream closed on purpose (tab hidden) schedules nothing.
+connect(); const s = open[open.length - 1];
+document.hidden = true; onVisibility(); const t0 = timers.length;
+s.onerror();
+if (timers.length !== t0) fail('an error on a deliberately closed stream scheduled a retry');
+
+// A constructor that throws still schedules a retry, or the page sits on the fallback poll
+// until the next visibility change.
+const Real = EventSource;
+EventSource = class { constructor() { throw new Error('nope'); } };
+document.hidden = false; es = null; const t1 = timers.length;
+connect();
+if (timers.length !== t1 + 1) fail('a throwing EventSource scheduled no retry');
+EventSource = Real;
+
+process.exit(bad === 0 ? 0 : 1);
+"""
+    )
+    return run_node("sse lifecycle", "sse_lifecycle.js", harness, scratch)
+
+
+def check_state_event_gate(script, scratch):
+    """An SSE `state` event refetches /status only when a poll landed or the data is 5 s old.
+
+    The event fires about once a second; the inverter is polled every few seconds. Refetching on
+    every event was ~2.4 KB a second of JSON built on the board for nothing new. The gate must
+    still refetch on a new poll at once, on the 5 s floor, and on an event with no count at all
+    -- older firmware sends none, and a page that went quiet on it would look frozen.
+    """
+    body = extract_function(script, "stateWantsRefresh")
+    if body is None:
+        print(
+            "FAIL: stateWantsRefresh() not found in index_html.h; this check needs updating"
+        )
+        return 1
+    harness = (
+        "let lastFetch = 0, lastPolls = null;\n"
+        + body
+        + """
+let bad = 0;
+const fail = m => { console.error(m); bad++; };
+const ev = n => JSON.stringify({polls: n});
+const want = (data, now, exp, what) => {
+  const got = stateWantsRefresh(data, now);
+  if (got) lastFetch = now;  // what refresh() does
+  if (got !== exp) fail(`${what}: expected ${exp}, got ${got}`);
+};
+
+want(ev(7), 1000, true, 'first event');
+want(ev(7), 2000, false, 'same poll count, 1 s later');
+want(ev(7), 4000, false, 'same poll count, 3 s later');
+want(ev(8), 4500, true, 'a poll landed');
+want(ev(8), 5500, false, 'same count again');
+want(ev(8), 9500, true, '5 s floor since the last fetch');
+want('', 9600, true, 'older firmware: no data');
+want('', 9700, true, 'older firmware: every event');
+want('not json', 9800, true, 'garbage data');
+want(ev(8), 9900, true, 'count back after a dataless event');
+want(ev(8), 10000, false, 'and then settled again');
+
+process.exit(bad === 0 ? 0 : 1);
+"""
+    )
+    return run_node("state event gate", "state_event_gate.js", harness, scratch)
+
+
+def check_bridge_clock(script, scratch):
+    """The Bridge-tab clock is the last reading plus the time since it arrived.
+
+    /status is no longer fetched every second, so the clock ticks in the page. It must still say
+    "not synced" before NTP, and must not turn a reading it cannot parse into "NaN-NaN-NaN".
+    """
+    body = extract_function(script, "clockText")
+    if body is None:
+        print("FAIL: clockText() not found in index_html.h; this check needs updating")
+        return 1
+    harness = (
+        "let S = null, sAt = Date.now() - 5000;\n"
+        + body
+        + """
+let bad = 0;
+const fail = m => { console.error(m); bad++; };
+const is = (want, what) => { const got = clockText(); if (got !== want) fail(`${what}: ${got}`); };
+S = {bridge: {time_synced: true, time: '2026-11-06 23:59:58'}};
+is('2026-11-07 00:00:03', 'reading plus 5 s, across midnight');
+S = {bridge: {time_synced: false, time: '2026-11-06 23:59:58'}};
+is('not synced', 'before NTP');
+S = {bridge: {time_synced: true, time: 'garbage'}};
+is('garbage', 'unparseable reading shown as is');
+S = null;
+is('not synced', 'no status yet');
+process.exit(bad === 0 ? 0 : 1);
+"""
+    )
+    return run_node("bridge clock", "bridge_clock.js", harness, scratch)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

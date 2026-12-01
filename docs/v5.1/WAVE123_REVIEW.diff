@@ -1,0 +1,1437 @@
+﻿diff --git a/profiles/afore/af5k_sl.toml b/profiles/afore/af5k_sl.toml
+index 56c72f0..26a3638 100644
+--- a/profiles/afore/af5k_sl.toml
++++ b/profiles/afore/af5k_sl.toml
+@@ -163,10 +163,19 @@ space = "input"
+ address = 2002                    # 0x07D2
+ type = "u16"
+ scale = 1
+ unit = "%"
+ 
++[[register]]                      # VERIFIED (A): Official docs v3.4 ('运行信息04', SOH)
++measurement = "battery.soh"
++display_name = "Battery State of Health"
++space = "input"
++address = 2003                    # 0x07D3
++type = "u16"
++scale = 1
++unit = "%"
++
+ [[register]]                      # VERIFIED (B, C): Roadmap + Solarman
+ measurement = "battery.voltage"
+ display_name = "Battery Voltage"
+ space = "input"
+ address = 2004                    # 0x07D4
+diff --git a/src/drivers/afore/external_ems_actuator.h b/src/drivers/afore/external_ems_actuator.h
+index eed7d0b..0524e40 100644
+--- a/src/drivers/afore/external_ems_actuator.h
++++ b/src/drivers/afore/external_ems_actuator.h
+@@ -36,10 +36,31 @@ public:
+             !bus.readHolding(unit, kMode, &mode, 1) || mode == kExternalMode)
+             return std::nullopt;
+         return mode;
+     }
+ 
++    static bool recoverOrphanExternalMode(ExternalEmsBus& bus, uint8_t unit, uint16_t fallbackMode = 0) {
++        if (unit < 1 || unit > 247 || !bus.ownsBus() || fallbackMode == kExternalMode)
++            return false;
++        uint16_t mode = 0;
++        if (!bus.readHolding(unit, kMode, &mode, 1)) return false;
++        if (mode != kExternalMode) return true;
++        for (unsigned attempt = 1; attempt <= 3; ++attempt) {
++            std::array<uint8_t, 11> frame{};
++            size_t length = 0;Esegui il deploy OTA del nuovo firmware `waveshare-1ch-v51-live-trial` sull'ESP32-S3 (`10.0.0.110`) e valida sul campo tutti i fix delle Wave 1–3.
+Al Companion ci penso io separatamente: concentrati solo sull'ESP32-S3.
+
+**Regola operativa:** su tutte le chiamate `POST`/`PATCH` verso l'ESP32 usa l'header `X-Requested-With: AforeEMS` (tranne nel test specifico anti-CSRF).
+
+Esegui questi 5 step in ordine rigoroso e fermati subito se uno fallisce:
+
+### Step 1 — Backup configurazione & Deploy OTA
+1. Scarica e salva in locale un backup della configurazione corrente (`GET /api/v1/ems/config` e `GET /api/v1/mqtt` o backup equivalente).
+2. Carica il firmware firmato `waveshare-1ch-v51-live-trial` su `10.0.0.110` tramite `tools/v51_ota.py`.
+3. Attendi il riavvio e monitora `GET /api/v1/health` per ~65 secondi.
+   - **Verifica:** nuovo `build_id` attivo, `ota_state == "valid"` entro 60 s, stack libero `>= 1024 B` su tutti i task, annota `heap_free` e `heap_max_alloc` iniziali.
+
+### Step 2 — Verifica Telemetria & Profilo in SHADOW
+1. Interroga `GET /api/v1/telemetry` (almeno 5 campionamenti a distanza di 2 s) e `GET /api/v1/logs`.
+   - **Verifica:** `errors == 0`, `telemetry_valid == true`, `|grid.age_ms - battery.age_ms| <= 250 ms`, e `battery.soh` letto correttamente dal profilo `af5k_sl.toml`.
+
+### Step 3 — Verifica Anti-CSRF e Rate Limit NVS (Restore)
+1. Invia una `POST /api/v1/ems/policy` (o `/api/v1/manual`) **senza** header `X-Requested-With: AforeEMS`.
+   - **Verifica:** risposta `403 Forbidden`.
+2. Simula la sequenza di restore della dashboard inviando in rapida sequenza (< 100 ms tra le due) i parametri salvati al punto 1 verso `POST /api/v1/ems/config` (policy) e subito dopo `POST /api/v1/mqtt` (broker) **con** l'header `X-Requested-With: AforeEMS`.
+   - **Verifica:** entrambe rispondono `200 OK` (nessun `429 Too Many Requests` tra target diversi).
+
+### Step 4 — Test P0: Disarmo sincrono `0x09C4` su `/api/v1/reboot` durante `LIVE`
+1. Esegui `PREFLIGHT` (`POST /api/v1/manual` con `operating_mode: PREFLIGHT`) e verifica che `0x09C4` sia `0` (`SelfUse`).
+2. Arma `LIVE` (`operating_mode: LIVE`) e verifica su `/api/v1/manual` e `/api/v1/logs` che sia entrato correttamente in `ExtEms` (`0x09C4 = 5`).
+3. Mentre `LIVE` è attivo, invia `POST /api/v1/reboot` (con header `X-Requested-With: AforeEMS`).
+4. Attendi il riavvio dell'ESP32, quindi esegui subito `PREFLIGHT` e controlla `/api/v1/logs`.
+   - **Verifica:** al riavvio il sistema parte in `SHADOW`, `0x09C4` risulta ripristinato a `0` (`SelfUse`) e `PREFLIGHT` va a buon fine senza errori `LIVE_PREFLIGHT_FAILED`.
+
+### Step 5 — Report Finale
+Restituiscimi una tabella sintetica con l'esito (`PASS`/`FAIL`) di ciascuno dei 4 step, i valori osservati (`ota_state`, `grid_batt_skew_ms`, `soh`, `heap_free`, `heap_max_alloc`) e gli estratti rilevanti di `/api/v1/logs` relativi al disarmo pre-reboot. Lascia l'ESP32 in `SHADOW` al termine dei test.
++            if (modbus::buildWriteMultipleRegisters(unit, kMode, &fallbackMode, 1,
++                    frame.data(), frame.size(), length) == modbus::BuildResult::Ok &&
++                bus.writeFrame(frame.data(), length)) {
++                if (bus.readHolding(unit, kMode, &mode, 1) && mode == fallbackMode)
++                    return true;
++            } else if (bus.readHolding(unit, kMode, &mode, 1) && mode == fallbackMode) {
++                return true;
++            }
++        }
++        return false;
++    }
++
+     bool verifyNativeMode() override {
+         return observedNativeMode(bus_, unit_) == nativeMode_;
+     }
+ 
+     bool enterExternalBatteryControl() override {
+@@ -103,16 +124,20 @@ public:
+         }
+         return std::nullopt;
+     }
+ 
+     bool release() override {
+-        uint16_t mode = 0;
+-        if (!hasControl() || !bus_.readHolding(unit_, kMode, &mode, 1)) return false;
+-        if (mode != kExternalMode) return mode == nativeMode_;
+-
+-        writeMode(nativeMode_);
+-        return bus_.readHolding(unit_, kMode, &mode, 1) && mode == nativeMode_;
++        if (!hasControl()) return false;
++        for (unsigned attempt = 1; attempt <= 3; ++attempt) {
++            uint16_t mode = 0;
++            if (bus_.readHolding(unit_, kMode, &mode, 1)) {
++                if (mode != kExternalMode) return mode == nativeMode_;
++                writeMode(nativeMode_);
++                if (bus_.readHolding(unit_, kMode, &mode, 1) && mode == nativeMode_) return true;
++            }
++        }
++        return false;
+     }
+ 
+ private:
+     bool writeMode(uint16_t mode) {
+         ++modeWriteAttempts_;
+diff --git a/src/drivers/afore/v51_reader.cpp b/src/drivers/afore/v51_reader.cpp
+index 5424719..cab7f02 100644
+--- a/src/drivers/afore/v51_reader.cpp
++++ b/src/drivers/afore/v51_reader.cpp
+@@ -169,31 +169,23 @@ void AforeReader::tick(uint32_t now) {
+     const auto stamp = millis();
+     if (block.address == 507 && ok) {
+         // Validate the grid block now, but publish the high-priority pair together.
+         EnergyState decoded = state_;
+         update(decoded, block, words.data(), stamp, true);
+-        ok = decoded.grid.status == Quality::Valid;
++        ok = decoded.grid.status == Quality::Valid &&
++             decoded.inverter.status == Quality::Valid;
+         if (ok) {
+             gridWords_ = words;
+             gridStamp_ = stamp;
+         } else {
+             state_.grid.status = Quality::Invalid;
++            state_.inverter.status = Quality::Invalid;
+             recordLog("FC04_DECODE_INVALID");
+         }
+     } else {
+         update(state_, block, words.data(), stamp, ok);
+     }
+-    if (block.address == 2000 && block.count >= 4) {
+-        if (!ok) {
+-            state_.soh.status = Quality::ReadError;
+-        } else {
+-            const double sohVal = double(words[3]);
+-            const bool validSoh = sohVal >= 0.0 && sohVal <= 100.0;
+-            state_.soh = {validSoh ? std::optional<double>(sohVal) : std::nullopt, stamp,
+-                          validSoh ? Quality::Valid : Quality::Invalid};
+-        }
+-    }
+     if (ok && ((block.address == 2002 || block.address == 2000) &&
+                (state_.soc.status != Quality::Valid ||
+                 (block.address == 2000 && state_.battery.status != Quality::Valid)) ||
+                (block.address == 552 && state_.pv.status != Quality::Valid))) {
+         recordLog("FC04_DECODE_INVALID");
+diff --git a/src/v51/clock_service.cpp b/src/v51/clock_service.cpp
+index a7e4c09..20b0d10 100644
+--- a/src/v51/clock_service.cpp
++++ b/src/v51/clock_service.cpp
+@@ -211,10 +211,22 @@ void appendClock(std::ostream& out,ClockStamp stamp) {
+         out<<'"'<<utc<<'"';
+     } else out<<"null";
+     out<<",\"uptime_ms\":"<<stamp.uptime<<",\"time_source\":\""<<timeSourceName(stamp.source)
+        <<"\",\"time_valid\":"<<(stamp.utc?"true":"false");
+ }
++size_t formatClock(char* out, size_t cap, ClockStamp stamp) {
++    if (!out || !cap) return 0;
++    char utc[21]{};
++    if (stamp.utc) iso8601(stamp.utc, utc);
++    int n = stamp.utc
++        ? snprintf(out, cap, ",\"timestamp\":\"%s\",\"uptime_ms\":%lu,\"time_source\":\"%s\",\"time_valid\":true",
++                   utc, static_cast<unsigned long>(stamp.uptime), timeSourceName(stamp.source))
++        : snprintf(out, cap, ",\"timestamp\":null,\"uptime_ms\":%lu,\"time_source\":\"%s\",\"time_valid\":false",
++                   static_cast<unsigned long>(stamp.uptime), timeSourceName(stamp.source));
++    if (n < 0) return 0;
++    return size_t(n) < cap ? size_t(n) : cap - 1;
++}
+ 
+ void loadClock(Preferences& preferences) {
+     storage=&preferences;
+     const auto previous=static_cast<time_t>(storage->getLong64("last_ntp_utc",0));
+     if(sane(previous))savedSync=previous;
+diff --git a/src/v51/clock_service.h b/src/v51/clock_service.h
+index 073dc8b..ca834c1 100644
+--- a/src/v51/clock_service.h
++++ b/src/v51/clock_service.h
+@@ -20,6 +20,7 @@ bool registerClock(httpd_handle_t server,bool (*authorize)(httpd_req_t*));
+ void serviceClock(bool wifiConnected);
+ ClockStamp clockStamp();
+ const char* timeSourceName(TimeSource source);
+ void addClock(JsonObject json, ClockStamp stamp);
+ void appendClock(std::ostream& out, ClockStamp stamp);
++size_t formatClock(char* out, size_t cap, ClockStamp stamp);
+ }
+diff --git a/src/v51/dashboard.html b/src/v51/dashboard.html
+index 77691fe..d848170 100644
+--- a/src/v51/dashboard.html
++++ b/src/v51/dashboard.html
+@@ -283,11 +283,11 @@ const signals={soc:['SOC batteria','%'],soh_pct:['Stato di salute batteria (SOH)
+ const check=new Set(['delegate_native_self_use','surplus_damping','grid_charge','surplus_only','daily_deadline','predictive','auto_season','enabled','tls','retain']);
+ const texts=new Set(['host','user','password','device','base','prefix']);
+ const fmt=(v,u='')=>v==null?'Non disponibile':typeof v==='number'?new Intl.NumberFormat('it-IT',{maximumFractionDigits:2}).format(v)+(u?' '+u:''):String(v);
+ function element(tag,text,cls){let e=document.createElement(tag);if(text!=null)e.textContent=text;if(cls)e.className=cls;return e}
+ function rows(id,items){$(id).replaceChildren(...items.map(([key,value,badge])=>{const row=element('div',null,'row'),reading=element('strong',value);if(badge){const mark=element('span',badge,'fresh');mark.dataset.warn=badge!=='Aggiornato';reading.append(document.createTextNode(' · '),mark)}row.append(element('span',key),reading);return row}))}
+-async function call(route,opts={}){const r=await fetch(api+route,{cache:'no-store',...opts});if(!r.ok)throw Error((await r.text()).slice(0,140));return r.json()}
++async function call(route,opts={}){const headers=opts.method&&opts.method!=='GET'?{'X-Requested-With':'AforeEMS',...(opts.headers||{})}:opts.headers;const r=await fetch(api+route,{cache:'no-store',...opts,...(headers?{headers}:{})});if(!r.ok)throw Error((await r.text()).slice(0,140));return r.json()}
+ let toastTimer=null;
+ function notice(text,error=false){const f=$('feedback');f.textContent=text;f.dataset.error=error;clearTimeout(toastTimer);if(text)toastTimer=setTimeout(()=>{f.textContent=''},error?7000:4000)}
+ const helpFields={
+  predictive:['Sì/no','Sì','SELF_USE, CHARGE_FIRST','Abilita la pianificazione predittiva stagionale basata su Solcast, meteo e profilo di carico.'],
+  auto_season:['Sì/no','Sì','Modello predittivo','Imposta automaticamente il SOC minimo al 10% in primavera/estate e al 20% in autunno/inverno.'],
+diff --git a/src/v51/ems_runtime.cpp b/src/v51/ems_runtime.cpp
+index 23ad42a..6c8b80c 100644
+--- a/src/v51/ems_runtime.cpp
++++ b/src/v51/ems_runtime.cpp
+@@ -66,49 +66,95 @@ Preferences* storage=nullptr;
+ bool (*checkAuth)(httpd_req_t*)=nullptr;
+ PredictiveCycleState savedCycleState{};
+ bool hasSavedCycleState=false;
+ bool cycleStateRestored=false;
+ 
+-template<typename T> void number(std::ostream& out,std::optional<T> value) {
+-    if (value) out<<*value;
+-    else out<<"null";
++template<typename T> void formatOpt(char* buf, size_t cap, size_t& pos, std::optional<T> value);
++template<> void formatOpt<int>(char* buf, size_t cap, size_t& pos, std::optional<int> value) {
++    if (pos >= cap) return;
++    const int n = value ? snprintf(buf + pos, cap - pos, "%d", *value)
++                        : snprintf(buf + pos, cap - pos, "null");
++    if (n > 0) pos += std::min(size_t(n), cap - pos - 1);
+ }
++template<> void formatOpt<double>(char* buf, size_t cap, size_t& pos, std::optional<double> value) {
++    if (pos >= cap) return;
++    const int n = value ? snprintf(buf + pos, cap - pos, "%.6g", *value)
++                        : snprintf(buf + pos, cap - pos, "null");
++    if (n > 0) pos += std::min(size_t(n), cap - pos - 1);
++}
++
++size_t formatAudit(char* buf, size_t cap, const EnergyState& e, const Policy& p, const Decision& d,
++                   uint32_t now, uint32_t seq, const char* provenance,
++                   bool executed, std::optional<int> applied, bool includeMeasuredExtras) {
++    if (!buf || !cap) return 0;
++    auto stamp = clockStamp();
++    stamp.uptime = now;
++    size_t pos = 0;
++    auto addStr = [&](const char* s) {
++        if (pos >= cap || !s) return;
++        const int n = snprintf(buf + pos, cap - pos, "%s", s);
++        if (n > 0) pos += std::min(size_t(n), cap - pos - 1);
++    };
++    const int nHead = snprintf(buf, cap, "{\"schema\":1,\"source\":\"%s\",\"seq\":%lu",
++                               provenance, static_cast<unsigned long>(seq));
++    if (nHead > 0) pos += std::min(size_t(nHead), cap - 1);
++    pos += formatClock(buf + pos, cap - pos, stamp);
++    const auto socOpt = essential(e.soc, now, p.staleMs);
++    const auto gridOpt = essential(e.grid, now, p.staleMs);
++    const int nMid = snprintf(buf + pos, cap - pos,
++        ",\"strategy\":\"%s\",\"configured\":\"%s\",\"previous\":\"%s\",\"state\":\"%s\",\"transition\":\"%s\",\"soc\":",
++        strategyName(d.strategy), strategyName(d.configured), strategyName(d.previous),
++        d.state, d.transition);
++    if (nMid > 0) pos += std::min(size_t(nMid), cap - pos - 1);
++    formatOpt(buf, cap, pos, socOpt);
++    addStr(",\"grid_w\":"); formatOpt(buf, cap, pos, gridOpt);
++    const int nQual = snprintf(buf + pos, cap - pos,
++        ",\"quality\":{\"soc\":\"%s\",\"grid\":\"%s\"},\"battery_w\":",
++        socOpt ? "valid" : "unavailable", gridOpt ? "valid" : "unavailable");
++    if (nQual > 0) pos += std::min(size_t(nQual), cap - pos - 1);
++    formatOpt(buf, cap, pos, essential(e.battery, now, p.staleMs));
++    addStr(",\"load_w\":"); formatOpt(buf, cap, pos, essential(e.load, now, p.staleMs));
++    addStr(",\"pv_w\":"); formatOpt(buf, cap, pos, essential(e.pv, now, p.staleMs));
++    const int nSafe = snprintf(buf + pos, cap - pos, ",\"safety_reason\":\"%s\",\"limited_w\":", d.safetyReason);
++    if (nSafe > 0) pos += std::min(size_t(nSafe), cap - pos - 1);
++    formatOpt(buf, cap, pos, d.limited);
++    addStr(",\"candidate_w\":"); formatOpt(buf, cap, pos, d.candidate);
++    addStr(",\"simulated_w\":"); formatOpt(buf, cap, pos, d.finalWatts);
++    addStr(",\"safety_min_w\":"); formatOpt(buf, cap, pos, d.lower);
++    addStr(",\"safety_max_w\":"); formatOpt(buf, cap, pos, d.upper);
++    addStr(",\"missing_wh\":"); formatOpt(buf, cap, pos, d.missingWh);
++    addStr(",\"average_w\":"); formatOpt(buf, cap, pos, d.averageW);
++    const int nTail = snprintf(buf + pos, cap - pos,
++        ",\"unreachable\":%s,\"effective_soc_min\":%d,\"recommended_charge_a\":%d"
++        ",\"season\":\"%s\",\"predictive_phase\":\"%s\",\"fog_active\":%s,\"low_sun_mode\":%s"
++        ",\"reason\":\"%s\",\"disposition\":\"%s\",\"executed\":%s,\"applied\":",
++        d.unreachable ? "true" : "false", d.effectiveFloor, d.recommendedChargeA,
++        d.seasonName, d.phase, d.fogActive ? "true" : "false", d.lowSunMode ? "true" : "false",
++        d.reason, d.disposition, executed ? "true" : "false");
++    if (nTail > 0) pos += std::min(size_t(nTail), cap - pos - 1);
++    formatOpt(buf, cap, pos, applied);
++    const int nAux = snprintf(buf + pos, cap - pos, ",\"aux1\":\"%s\",\"modbus_write_count\":%u",
++                              auxOn() ? "ON" : "OFF",
++                              strcmp(provenance, "MEASURED") == 0 ? modbusWriteCount() : 0u);
++    if (nAux > 0) pos += std::min(size_t(nAux), cap - pos - 1);
++    if (includeMeasuredExtras) {
++        const int nLive = snprintf(buf + pos, cap - pos, ",\"live_trial_active\":%s,\"ha_inputs\":",
++                                   liveTrialActive() ? "true" : "false");
++        if (nLive > 0) pos += std::min(size_t(nLive), cap - pos - 1);
++        pos += haSummaryBrief(buf + pos, cap - pos);
++    }
++    addStr("}");
++    buf[pos < cap ? pos : cap - 1] = '\0';
++    return pos;
++}
++
+ std::string audit(const EnergyState& e,const Policy& p,const Decision& d,
+                   uint32_t now,uint32_t seq,const char* provenance,
+                   bool executed=false,std::optional<int> applied=std::nullopt) {
+-    std::ostringstream out;
+-    auto stamp=clockStamp();
+-    stamp.uptime=now;
+-    out<<"{\"schema\":1,\"source\":\""<<provenance<<"\",\"seq\":"<<seq;
+-    appendClock(out,stamp);
+-    out<<",\"strategy\":\""<<strategyName(d.strategy)
+-       <<"\",\"configured\":\""<<strategyName(d.configured)<<"\",\"previous\":\""<<strategyName(d.previous)
+-       <<"\",\"state\":\""<<d.state<<"\",\"transition\":\""<<d.transition<<"\",\"soc\":";
+-    number(out,essential(e.soc,now,p.staleMs));
+-    out<<",\"grid_w\":"; number(out,essential(e.grid,now,p.staleMs));
+-    out<<",\"quality\":{\"soc\":\""<<(essential(e.soc,now,p.staleMs)?"valid":"unavailable")<<"\",\"grid\":\""<<(essential(e.grid,now,p.staleMs)?"valid":"unavailable")<<"\"}";
+-    out<<",\"battery_w\":"; number(out,essential(e.battery,now,p.staleMs));
+-    out<<",\"load_w\":"; number(out,essential(e.load,now,p.staleMs));
+-    out<<",\"pv_w\":"; number(out,essential(e.pv,now,p.staleMs));
+-    out<<",\"safety_reason\":\""<<d.safetyReason<<"\",\"limited_w\":";number(out,d.limited);
+-    out<<",\"candidate_w\":"; number(out,d.candidate);
+-    out<<",\"simulated_w\":"; number(out,d.finalWatts);
+-    out<<",\"safety_min_w\":"; number(out,d.lower);
+-    out<<",\"safety_max_w\":"; number(out,d.upper);
+-    out<<",\"missing_wh\":"; number(out,d.missingWh);
+-    out<<",\"average_w\":"; number(out,d.averageW);
+-    out<<",\"unreachable\":"<<(d.unreachable ? "true":"false");
+-    out<<",\"effective_soc_min\":"<<d.effectiveFloor;
+-    out<<",\"recommended_charge_a\":"<<d.recommendedChargeA;
+-    out<<",\"season\":\""<<d.seasonName<<"\",\"predictive_phase\":\""<<d.phase<<"\"";
+-    out<<",\"fog_active\":"<<(d.fogActive ? "true":"false")<<",\"low_sun_mode\":"<<(d.lowSunMode ? "true":"false");
+-    out<<",\"reason\":\""<<d.reason<<"\",\"disposition\":\""<<d.disposition
+-       <<"\",\"executed\":"<<(executed?"true":"false")<<",\"applied\":";
+-    number(out,applied);
+-    out<<",\"aux1\":\""<<(auxOn()?"ON":"OFF")
+-       <<"\",\"modbus_write_count\":"<<(strcmp(provenance,"MEASURED")==0?modbusWriteCount():0)<<"}";
+-    return out.str();
++    char buf[1536];
++    const size_t len = formatAudit(buf, sizeof(buf), e, p, d, now, seq, provenance, executed, applied, false);
++    return std::string(buf, len);
+ }
+ 
+ esp_err_t getPolicy(httpd_req_t* r) {
+     if (!checkAuth(r)) return ESP_OK;
+     std::ostringstream json;
+@@ -131,10 +177,11 @@ esp_err_t setPolicy(httpd_req_t* r) {
+         const int n=httpd_req_recv(r,body+offset,r->content_len-offset);
+         if (n<=0) return ESP_FAIL;
+         offset+=n;
+     }
+     if (strlen(body)!=offset) return httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"Invalid form");
++    if (!checkNvsWriteRateLimit(r)) return ESP_OK;
+     if (!applyPolicy(body,0,strcmp(body,"rollback=1")==0?3:0)) return httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"Invalid policy or persistence failed");
+     return getPolicy(r);
+ }
+ esp_err_t replay(httpd_req_t* r) {
+     if (!checkAuth(r)) return ESP_OK;
+@@ -659,15 +706,13 @@ Decision tickEms(const EnergyState& state,uint32_t now,uint32_t seq,bool recordN
+     return result;
+ }
+ void recordEmsDecision(const EnergyState& state,const Decision& result,uint32_t now,uint32_t seq,
+                        bool executed,std::optional<int> applied) {
+     const auto p = activePolicy();
+-    auto line=audit(state,p,result,now,seq,"MEASURED",executed,applied);
+-    line.pop_back();
+-    line+=liveTrialActive()?",\"live_trial_active\":true":",\"live_trial_active\":false";
+-    line+=",\"ha_inputs\":"+haSummary(false)+"}";
+-    recordDecision(state,now,line);
++    static char buf[1536];
++    const size_t len = formatAudit(buf, sizeof(buf), state, p, result, now, seq, "MEASURED", executed, applied, true);
++    recordDecision(state, now, buf, len);
+ }
+ void registerEms(httpd_handle_t server,bool (*authorize)(httpd_req_t*)) {
+     checkAuth=authorize;
+     const httpd_uri_t routes[]={
+         {"/api/v1/ems/config",HTTP_GET,getPolicy,nullptr},
+diff --git a/src/v51/live_executor.h b/src/v51/live_executor.h
+index 8af7224..efd5859 100644
+--- a/src/v51/live_executor.h
++++ b/src/v51/live_executor.h
+@@ -21,10 +21,22 @@ inline bool nativeDelegationBudgetAllows(uint32_t cooldownRemainingMs, unsigned
+                                          unsigned maximumWrites) {
+     return cooldownRemainingMs == 0 && writesToday < maximumWrites &&
+            maximumWrites - writesToday >= 2;
+ }
+ 
++inline uint32_t nativeSwitchCooldownRemaining(std::optional<uint32_t>& lastSwitchMs,
++                                              uint32_t now, uint32_t cooldownSec) {
++    if (!lastSwitchMs) return 0;
++    const uint32_t cooldownMs = cooldownSec * 1000u;
++    const uint32_t elapsed = now - *lastSwitchMs;
++    if (elapsed >= cooldownMs) {
++        lastSwitchMs.reset();
++        return 0;
++    }
++    return cooldownMs - elapsed;
++}
++
+ // One instance belongs to the task that owns the actuator. SHADOW is the boot
+ // state. Arming is volatile and always requires an explicit request.
+ class LiveExecutor {
+ public:
+     explicit LiveExecutor(LiveActuator& actuator) : actuator_(actuator) {}
+@@ -36,10 +48,11 @@ public:
+             (leaseMs && (!*leaseMs || *leaseMs > INT32_MAX)) || !actuator_.hasControl())
+             return false;
+         if (startNative && !actuator_.verifyNativeMode()) return false;
+         armed_ = true;
+         delegated_ = startNative;
++        invalidStreak_ = 0;
+         confirmedAt_ = now;
+         leaseStarted_ = now;
+         leaseMs_ = leaseMs;
+         status_ = LiveStatus::Armed;
+         return true;
+@@ -68,10 +81,11 @@ public:
+ 
+     LiveResult resumeExternal(uint32_t now) {
+         if (!nativeDelegated()) return {status_, {}};
+         if (!actuator_.verifyNativeMode()) return stop(LiveStatus::OwnershipLost, false);
+         delegated_ = false;
++        invalidStreak_ = 0;
+         if (!actuator_.enterExternalBatteryControl()) return stop(LiveStatus::ReadbackFailed);
+         confirmedAt_ = now;
+         return {status_ = LiveStatus::Armed, {}};
+     }
+ 
+@@ -82,15 +96,32 @@ public:
+         if (leaseMs_ && now - leaseStarted_ >= *leaseMs_) return stop(LiveStatus::LeaseExpired);
+         if ((confirmed_ || delegated_) && now - confirmedAt_ >= kWatchdogMs)
+             return stop(LiveStatus::WatchdogExpired);
+         if (!maxDecisionAgeMs || maxDecisionAgeMs >= kHeartbeatMs ||
+             now - decisionAt > maxDecisionAgeMs ||
+-            decision.strategy == Strategy::Safe || decision.strategy == Strategy::Native ||
+-            !decision.finalWatts || !decision.lower || !decision.upper ||
+-            *decision.finalWatts < *decision.lower || *decision.finalWatts > *decision.upper)
++            decision.strategy == Strategy::Native)
++            return stop(LiveStatus::DecisionInvalid);
++
++        const bool voltageLimit =
++            decision.safetyReason && std::string_view(decision.safetyReason) == "VOLTAGE_LIMIT";
++        const bool missingOrSafe =
++            decision.strategy == Strategy::Safe || !decision.finalWatts ||
++            !decision.lower || !decision.upper;
++        const bool outOfBounds =
++            !missingOrSafe && (*decision.finalWatts < *decision.lower || *decision.finalWatts > *decision.upper);
++
++        if (outOfBounds || (missingOrSafe && voltageLimit))
+             return stop(LiveStatus::DecisionInvalid);
+ 
++        if (missingOrSafe) {
++            if (++invalidStreak_ <= kMaxInvalidStreak) {
++                return {delegated_ ? LiveStatus::NativeDelegated : LiveStatus::Holding, {}};
++            }
++            return stop(LiveStatus::DecisionInvalid);
++        }
++        invalidStreak_ = 0;
++
+         if (delegated_) {
+             if (now - confirmedAt_ >= kHeartbeatMs) {
+                 if (!actuator_.verifyNativeMode()) return stop(LiveStatus::OwnershipLost, false);
+                 confirmedAt_ = now;
+             }
+@@ -110,22 +141,25 @@ public:
+     }
+ 
+ private:
+     static constexpr uint32_t kHeartbeatMs = 30000;
+     static constexpr uint32_t kWatchdogMs = 120000;
++    static constexpr unsigned kMaxInvalidStreak = 3;
+ 
+     LiveResult stop(LiveStatus status, bool release = true) {
+         armed_ = false;
++        invalidStreak_ = 0;
+         confirmed_.reset();
+         const bool restored = !release || (delegated_ ? actuator_.verifyNativeMode() : actuator_.release());
+         delegated_ = false;
+         status_ = restored ? status : LiveStatus::ReleaseFailed;
+         return {status_, {}};
+     }
+ 
+     LiveActuator& actuator_;
+     bool armed_ = false, delegated_ = false;
++    unsigned invalidStreak_ = 0;
+     uint32_t leaseStarted_ = 0, confirmedAt_ = 0;
+     std::optional<uint32_t> leaseMs_;
+     std::optional<int> confirmed_;
+     LiveStatus status_ = LiveStatus::Shadow;
+ };
+diff --git a/src/v51/live_trial.cpp b/src/v51/live_trial.cpp
+index 5290e7f..039773e 100644
+--- a/src/v51/live_trial.cpp
++++ b/src/v51/live_trial.cpp
+@@ -5,10 +5,11 @@
+ #include "ems_runtime.h"
+ #include "clock_service.h"
+ #include "trainer_response.h"
+ #include "remote.h"
+ 
++#include <Preferences.h>
+ #include <cstdio>
+ #include <atomic>
+ #include <mutex>
+ 
+ namespace heliograph::v51 {
+@@ -17,133 +18,282 @@ Policy trialPolicy;
+ uint32_t durationMs = 1800000;
+ enum class Request { None, Preflight, Start, Stop };
+ std::mutex trialMutex;
+ std::atomic<bool> active{false};
+ Request pending = Request::None;
++bool hasTrainerConfig = false;
++bool reqTrainer = true;
++unsigned reqSampleSeconds = 2;
++
++struct LiveTrialSnapshot {
++    bool operatingLive = false;
++    const char* liveLock = "PREFLIGHT_REQUIRED";
++    bool trainer = true;
++    unsigned sampleSeconds = 2;
++    uint32_t durationMs = 1800000;
++    bool delegatedNative = false;
++    std::optional<uint16_t> nativeMode;
++    unsigned dailyModeSwitches = 0;
++    uint32_t cooldownRemainingMs = 0;
++    uint32_t confirmedCount = 0;
++    uint32_t lastWrite = 0;
++    std::optional<int> confirmedWatts;
++    const char* trainerSampleState = "UNINITIALIZED";
++    const char* trainerDeadline = "NONE";
++    const char* trainerVerification = "NORMAL";
++    uint32_t trainerCommandAgeMs = 0;
++    uint32_t trainerPendingAgeMs = 0;
++    uint32_t trainerSampleAgeMs = 0;
++    std::optional<uint32_t> trainerPhysicalAgeMs;
++};
++LiveTrialSnapshot snapshot;
+ std::optional<uint16_t> nativeMode;
+ std::optional<afore::ExternalEmsActuator> actuator;
+ std::optional<LiveExecutor> executor;
+ std::optional<int> confirmedWatts;
+ bool trainer = true;
+ TrainerResponse response;
+ unsigned sampleSeconds = 2;
+ uint32_t started = 0, lastWrite = 0, confirmedCount = 0, lastTrace = 0;
+-uint32_t lastModeSwitch = 0;
++std::optional<uint32_t> lastModeSwitch;
+ unsigned dailyModeSwitches = 0, accountedModeWrites = 0;
+ int switchDay = -1;
++bool budgetLoaded = false;
++bool bootOrphanChecked = false;
+ const char* status = "PREFLIGHT_REQUIRED";
+ 
++struct SwitchBudgetNvs {
++    int day;
++    unsigned count;
++};
++
++void loadSwitchBudgetOnce() {
++    if (budgetLoaded) return;
++    budgetLoaded = true;
++    Preferences prefs;
++    if (prefs.begin("afore-v51", true)) {
++        SwitchBudgetNvs saved{};
++        if (prefs.getBytesLength("live-sw-v1") == sizeof(saved) &&
++            prefs.getBytes("live-sw-v1", &saved, sizeof(saved)) == sizeof(saved)) {
++            switchDay = saved.day;
++            dailyModeSwitches = saved.count;
++        }
++        prefs.end();
++    }
++}
++
++void saveSwitchBudget() {
++    Preferences prefs;
++    if (prefs.begin("afore-v51", false)) {
++        const SwitchBudgetNvs rec{switchDay, dailyModeSwitches};
++        prefs.putBytes("live-sw-v1", &rec, sizeof(rec));
++        prefs.end();
++    }
++}
++
+ void accountModeWrites(uint32_t now) {
++    loadSwitchBudgetOnce();
+     const auto utc = clockStamp().utc;
+     std::tm local{};
+     const int day = utc && localtime_r(&utc, &local)
+         ? (local.tm_year + 1900) * 366 + local.tm_yday
+         : int(now / 86400000u);
+     if (switchDay != day) {
+-        if (switchDay >= 0 && (switchDay < 366) == (day < 366) && day > switchDay)
++        if (switchDay >= 0 && (switchDay < 366) == (day < 366) && day > switchDay) {
+             dailyModeSwitches = 0;
++            saveSwitchBudget();
++        }
+         switchDay = day;
+     }
+     if (actuator && actuator->modeWriteAttempts() > accountedModeWrites) {
+         dailyModeSwitches += actuator->modeWriteAttempts() - accountedModeWrites;
+         accountedModeWrites = actuator->modeWriteAttempts();
+         lastModeSwitch = now;
++        saveSwitchBudget();
+     }
+ }
+ 
+ uint32_t cooldownRemaining(uint32_t now) {
+-    const auto cooldown = uint32_t(trialPolicy.nativeSwitchCooldownSec) * 1000;
+-    return cooldown - std::min(cooldown, now - lastModeSwitch);
++    return nativeSwitchCooldownRemaining(lastModeSwitch, now,
++                                         uint32_t(trialPolicy.nativeSwitchCooldownSec));
+ }
+ 
++void publishSnapshot(uint32_t now) {
++    LiveTrialSnapshot s;
++    s.operatingLive = executor.has_value();
++    s.liveLock = status;
++    s.trainer = trainer;
++    s.sampleSeconds = sampleSeconds;
++    s.durationMs = durationMs;
++    s.delegatedNative = executor && executor->nativeDelegated();
++    s.nativeMode = nativeMode;
++    s.dailyModeSwitches = dailyModeSwitches;
++    s.cooldownRemainingMs = cooldownRemaining(now);
++    s.confirmedCount = confirmedCount;
++    s.lastWrite = lastWrite;
++    s.confirmedWatts = confirmedWatts;
++    const auto& debug = response.diagnostic();
++    s.trainerSampleState = debug.sample;
++    s.trainerDeadline = debug.deadline;
++    s.trainerVerification = response.verificationState();
++    s.trainerCommandAgeMs = debug.commandAgeMs;
++    s.trainerPendingAgeMs = debug.pendingAgeMs;
++    s.trainerSampleAgeMs = debug.sampleAgeMs;
++    s.trainerPhysicalAgeMs = debug.physicalAgeMs;
++    const std::lock_guard guard(trialMutex);
++    snapshot = s;
++}
++
++struct SnapshotGuard {
++    uint32_t now;
++    explicit SnapshotGuard(uint32_t t) : now(t) {}
++    ~SnapshotGuard() { publishSnapshot(now); }
++};
++
+ void releaseSession(const char* reason) {
+     accountModeWrites(clockStamp().uptime);
+     status = reason;
+     active.store(false);
+     executor.reset();
+     actuator.reset();
+     nativeMode.reset();
+     recordLog(reason);
+ }
++
++std::optional<uint16_t> observeOrRecoverNativeMode(AforeReader& reader, uint32_t now) {
++    auto observed = afore::ExternalEmsActuator::observedNativeMode(reader, reader.unit());
++    if (observed) return observed;
++    uint16_t rawMode = 0;
++    if (!reader.ownsBus() || !reader.readHolding(reader.unit(), 0x09C4, &rawMode, 1) ||
++        rawMode != 5) {
++        return std::nullopt;
++    }
++    recordLog("LIVE_ORPHAN_EXT_EMS_DETECTED mode=5 recovering_to_selfuse=0");
++    const bool recovered = afore::ExternalEmsActuator::recoverOrphanExternalMode(reader, reader.unit(), 0);
++    loadSwitchBudgetOnce();
++    ++dailyModeSwitches;
++    lastModeSwitch = now;
++    saveSwitchBudget();
++    if (!recovered) {
++        recordLog("LIVE_ORPHAN_EXT_EMS_RECOVERY_FAILED");
++        return std::nullopt;
++    }
++    recordLog("LIVE_ORPHAN_EXT_EMS_RECOVERED_TO_SELFUSE");
++    return afore::ExternalEmsActuator::observedNativeMode(reader, reader.unit());
++}
+ }
+ 
+ bool liveTrialActive() { return active.load(); }
+ 
+ bool liveTrialExecuted() {
+     const std::lock_guard guard(trialMutex);
+-    return active.load() && executor && !executor->nativeDelegated() && confirmedWatts.has_value();
++    return active.load() && snapshot.operatingLive && !snapshot.delegatedNative && snapshot.confirmedWatts.has_value();
+ }
+ 
+ std::optional<int> liveTrialAppliedWatts() {
+     const std::lock_guard guard(trialMutex);
+-    if (active.load() && executor && !executor->nativeDelegated()) return confirmedWatts;
++    if (active.load() && snapshot.operatingLive && !snapshot.delegatedNative) return snapshot.confirmedWatts;
+     return std::nullopt;
+ }
+ 
++void disarmLiveTrialSync() {
++    if (executor) {
++        const auto result = executor->disarm();
++        releaseSession(result.status == LiveStatus::Shadow ? "LIVE_TRIAL_ABORTED_NATIVE_RESTORED"
++                                                          : "LIVE_TRIAL_RELEASE_FAILED");
++        publishSnapshot(clockStamp().uptime);
++    }
++}
++
+ bool configureLiveTrainer(bool enabled, unsigned interval) {
+     const std::lock_guard guard(trialMutex);
+-    if (executor || pending != Request::None || interval < 1 || interval > 30) return false;
+-    trainer = enabled;
+-    sampleSeconds = interval;
++    if (snapshot.operatingLive || pending != Request::None || interval < 1 || interval > 30) return false;
++    reqTrainer = enabled;
++    reqSampleSeconds = interval;
++    hasTrainerConfig = true;
++    snapshot.trainer = enabled;
++    snapshot.sampleSeconds = interval;
+     return true;
+ }
+ 
+ bool requestLiveTrial(const char* action) {
+     const std::lock_guard guard(trialMutex);
+     if (strcmp(action, "SHADOW") == 0) {
+         pending = Request::Stop;
+         return true;
+     }
+-    if (pending != Request::None || executor) return false;
++    if (pending != Request::None || snapshot.operatingLive) return false;
+     if (strcmp(action, "PREFLIGHT") == 0) {
+         pending = Request::Preflight;
+         return true;
+     }
+     if (strcmp(action, "LIVE") != 0) return false;
+     pending = Request::Start;
+     return true;
+ }
+ 
+ void appendLiveTrialStatus(JsonObject out) {
+-    const std::lock_guard guard(trialMutex);
+-    out["operating_mode"] = executor ? "LIVE" : "SHADOW";
+-    out["live_lock"] = status;
++    LiveTrialSnapshot s;
++    bool isPending = false;
++    {
++        const std::lock_guard guard(trialMutex);
++        s = snapshot;
++        isPending = pending != Request::None;
++    }
++    out["operating_mode"] = s.operatingLive ? "LIVE" : "SHADOW";
++    out["live_lock"] = s.liveLock;
+     out["live_trial_available"] = true;
+-    out["live_trainer"] = trainer;
+-    out["live_trainer_sample_s"] = sampleSeconds;
++    out["live_trainer"] = s.trainer;
++    out["live_trainer_sample_s"] = s.sampleSeconds;
+     out["live_trial_max_w"] = nullptr;
+     out["live_trial_duration_s"] = nullptr;
+-    if (trainer) {
+-        out["live_trial_duration_s"] = durationMs / 1000;
++    if (s.trainer) {
++        out["live_trial_duration_s"] = s.durationMs / 1000;
+     }
+-    out["live_trial_pending"] = pending != Request::None;
+-    out["live_delegated_native"] = executor && executor->nativeDelegated();
++    out["live_trial_pending"] = isPending;
++    out["live_delegated_native"] = s.delegatedNative;
+     out["native_mode"] = nullptr;
+-    if (nativeMode) out["native_mode"] = *nativeMode;
+-    out["mode_switches_today"] = dailyModeSwitches;
+-    out["mode_switch_cooldown_remaining_s"] = (cooldownRemaining(clockStamp().uptime) + 999) / 1000;
+-    out["live_trial_confirmed_count"] = confirmedCount;
++    if (s.nativeMode) out["native_mode"] = *s.nativeMode;
++    out["mode_switches_today"] = s.dailyModeSwitches;
++    out["mode_switch_cooldown_remaining_s"] = (s.cooldownRemainingMs + 999) / 1000;
++    out["live_trial_confirmed_count"] = s.confirmedCount;
+     out["modbus_write_count"] = modbusWriteCount();
+-    out["live_trial_last_confirmed_uptime_ms"] = lastWrite;
++    out["live_trial_last_confirmed_uptime_ms"] = s.lastWrite;
+     out["live_trial_w"] = nullptr;
+-    if (confirmedWatts) out["live_trial_w"] = *confirmedWatts;
+-    const auto& debug = response.diagnostic();
+-    out["trainer_sample_state"] = debug.sample;
+-    out["trainer_deadline"] = debug.deadline;
+-    out["trainer_verification"] = response.verificationState();
+-    out["trainer_command_age_ms"] = debug.commandAgeMs;
+-    out["trainer_pending_age_ms"] = debug.pendingAgeMs;
+-    out["trainer_sample_age_ms"] = debug.sampleAgeMs;
++    if (s.confirmedWatts) out["live_trial_w"] = *s.confirmedWatts;
++    out["trainer_sample_state"] = s.trainerSampleState;
++    out["trainer_deadline"] = s.trainerDeadline;
++    out["trainer_verification"] = s.trainerVerification;
++    out["trainer_command_age_ms"] = s.trainerCommandAgeMs;
++    out["trainer_pending_age_ms"] = s.trainerPendingAgeMs;
++    out["trainer_sample_age_ms"] = s.trainerSampleAgeMs;
+     out["trainer_physical_age_ms"] = nullptr;
+-    if (debug.physicalAgeMs) out["trainer_physical_age_ms"] = *debug.physicalAgeMs;
++    if (s.trainerPhysicalAgeMs) out["trainer_physical_age_ms"] = *s.trainerPhysicalAgeMs;
+ }
+ 
+ void serviceLiveTrial(AforeReader& reader, Decision decision, uint32_t now, bool healthy) {
+-    const std::lock_guard guard(trialMutex);
++    SnapshotGuard snapGuard(now);
+     accountModeWrites(now);
+-    const Request request = pending;
+-    pending = Request::None;
++    Request request = Request::None;
++    bool applyTrainerCfg = false;
++    bool nextTrainer = false;
++    unsigned nextSampleSeconds = 2;
++    {
++        const std::lock_guard guard(trialMutex);
++        request = pending;
++        pending = Request::None;
++        if (hasTrainerConfig && !executor) {
++            applyTrainerCfg = true;
++            nextTrainer = reqTrainer;
++            nextSampleSeconds = reqSampleSeconds;
++            hasTrainerConfig = false;
++        }
++    }
++    if (applyTrainerCfg) {
++        trainer = nextTrainer;
++        sampleSeconds = nextSampleSeconds;
++    }
+     if (request == Request::Stop && executor) {
+         const auto result = executor->disarm();
+         releaseSession(result.status == LiveStatus::Shadow ? "LIVE_TRIAL_ABORTED_NATIVE_RESTORED"
+                                                           : "LIVE_TRIAL_RELEASE_FAILED");
+         return;
+@@ -151,29 +301,45 @@ void serviceLiveTrial(AforeReader& reader, Decision decision, uint32_t now, bool
+     if (request == Request::Stop && !executor) {
+         nativeMode.reset();
+         status = "PREFLIGHT_REQUIRED";
+         return;
+     }
++    if (!executor && healthy && !bootOrphanChecked &&
++        request != Request::Preflight && request != Request::Start) {
++        bootOrphanChecked = true;
++        (void)observeOrRecoverNativeMode(reader, now);
++    }
+     if (request == Request::Preflight) {
+-        nativeMode = healthy ? afore::ExternalEmsActuator::observedNativeMode(reader, reader.unit())
++        bootOrphanChecked = true;
++        nativeMode = healthy ? observeOrRecoverNativeMode(reader, now)
+                              : std::nullopt;
+         status = nativeMode ? "LIVE_PREFLIGHT_OK" : "LIVE_PREFLIGHT_FAILED";
+         if (nativeMode) {
+             char line[64]{};
+             snprintf(line, sizeof(line), "LIVE_PREFLIGHT_OK native_mode=%u", unsigned(*nativeMode));
+             recordLog(line);
++            if (*nativeMode != 0) {
++                snprintf(line, sizeof(line), "LIVE_NATIVE_MODE_WARNING mode=%u expected=0_SelfUse", unsigned(*nativeMode));
++                recordLog(line);
++            }
+         } else {
+             recordLog(status);
+         }
+     }
+     if (request == Request::Start) {
+-        nativeMode = healthy ? afore::ExternalEmsActuator::observedNativeMode(reader, reader.unit())
++        bootOrphanChecked = true;
++        nativeMode = healthy ? observeOrRecoverNativeMode(reader, now)
+                              : std::nullopt;
+         if (!nativeMode || !decision.finalWatts || !decision.lower || !decision.upper) {
+             releaseSession("LIVE_TRIAL_START_REFUSED");
+             return;
+         }
++        if (*nativeMode != 0) {
++            char warnLine[72]{};
++            snprintf(warnLine, sizeof(warnLine), "LIVE_NATIVE_MODE_WARNING mode=%u expected=0_SelfUse", unsigned(*nativeMode));
++            recordLog(warnLine);
++        }
+         accountedModeWrites = 0;
+         actuator.emplace(reader, reader.unit(), *nativeMode, true, recordLog);
+         executor.emplace(*actuator);
+         trialPolicy = activePolicy();
+         durationMs = uint32_t(trialPolicy.trainerSec) * 1000;
+@@ -215,17 +381,18 @@ void serviceLiveTrial(AforeReader& reader, Decision decision, uint32_t now, bool
+     if (!healthy) decision.finalWatts.reset();
+     const bool usable = decision.finalWatts && decision.lower && decision.upper &&
+         *decision.finalWatts >= *decision.lower && *decision.finalWatts <= *decision.upper &&
+         decision.strategy != Strategy::Safe && decision.strategy != Strategy::Native;
+     const auto socNow = reader.state().soc.usable(now);
++    const bool floorBreach = socNow && *socNow <= decision.effectiveFloor + 1;
+     const bool canDelegateNative = !trainer && trialPolicy.delegateNativeSelfUse == 1 &&
+         nativeMode == 0 && decision.strategy == Strategy::SelfUse &&
+         trialPolicy.gridTarget == 0 &&
+         std::string_view(decision.safetyReason) == "NONE" &&
+         socNow && *socNow >= decision.effectiveFloor + std::max(trialPolicy.hysteresis, 3);
+     const bool mustResumeExternal = !canDelegateNative &&
+-        (trainer || !socNow || *socNow <= decision.effectiveFloor + 1 ||
++        (trainer || !socNow || floorBreach ||
+          decision.strategy != Strategy::SelfUse ||
+          trialPolicy.delegateNativeSelfUse == 0 ||
+          trialPolicy.gridTarget != 0 ||
+          std::string_view(decision.safetyReason) != "NONE");
+     if (usable && canDelegateNative && !executor->nativeDelegated()) {
+@@ -238,19 +405,25 @@ void serviceLiveTrial(AforeReader& reader, Decision decision, uint32_t now, bool
+             accountModeWrites(now);
+             confirmedWatts.reset();
+             response = TrainerResponse{trialPolicy};
+             recordLog("LIVE_NATIVE_DELEGATED");
+         }
+-    } else if (usable && mustResumeExternal && executor->nativeDelegated()) {
++    } else if ((usable || floorBreach) && mustResumeExternal && executor->nativeDelegated()) {
+         const auto resumed = executor->resumeExternal(now);
+         if (resumed.status != LiveStatus::Armed) {
+             releaseSession(resumed.status == LiveStatus::ReleaseFailed ? "LIVE_TRIAL_RELEASE_FAILED"
+                                                                      : "LIVE_TRIAL_FAULT_STOPPED");
+             return;
+         }
+         accountModeWrites(now);
+         recordLog("LIVE_NATIVE_RESUMED_EXTERNAL");
++        if (!usable && floorBreach) {
++            decision.strategy = Strategy::SelfUse;
++            decision.lower = 0;
++            decision.upper = 0;
++            decision.finalWatts = 0;
++        }
+     }
+     if (trainer && !executor->nativeDelegated() && confirmedWatts && usable) {
+         const auto& sample = reader.state().battery;
+         const auto measured = sample.usable(now);
+         const auto battV = reader.state().batteryVoltage.usable(now);
+diff --git a/src/v51/live_trial.h b/src/v51/live_trial.h
+index 47c329d..e660d09 100644
+--- a/src/v51/live_trial.h
++++ b/src/v51/live_trial.h
+@@ -7,14 +7,16 @@ namespace heliograph::v51 {
+ #undef V51_BUILD_ID
+ #define V51_BUILD_ID "v5.2.4-live-ESP32"
+ bool liveTrialActive();
+ bool liveTrialExecuted();
+ std::optional<int> liveTrialAppliedWatts();
++void disarmLiveTrialSync();
+ #else
+ inline constexpr bool liveTrialActive() { return false; }
+ inline constexpr bool liveTrialExecuted() { return false; }
+ inline std::optional<int> liveTrialAppliedWatts() { return std::nullopt; }
++inline void disarmLiveTrialSync() {}
+ #endif
+ }
+ 
+ #ifdef V51_LIVE_TRIAL
+ #include <ArduinoJson.h>
+diff --git a/src/v51/m4.cpp b/src/v51/m4.cpp
+index 2bab0cd..f63a1f0 100644
+--- a/src/v51/m4.cpp
++++ b/src/v51/m4.cpp
+@@ -814,10 +814,12 @@ esp_err_t saveBroker(httpd_req_t *r) {
+     size += n;
+   }
+   JsonDocument doc;
+   if (deserializeJson(doc, data, size) || !doc.is<JsonObject>())
+     return invalid();
++  if (!checkNvsWriteRateLimit(r))
++    return ESP_OK;
+   Broker b;
+   {
+     const std::lock_guard guard(brokerLock);
+     b = configured;
+   }
+@@ -949,28 +951,24 @@ esp_err_t getSystem(httpd_req_t *r) {
+ }
+ esp_err_t reboot(httpd_req_t *r) {
+   if (!authorized(r))
+     return ESP_OK;
+   auto result = jsonResponse(r, "{\"restart\":true}");
+-  xTaskCreate(
+-      [](void *) {
+-        vTaskDelay(pdMS_TO_TICKS(300));
+-        ESP.restart();
+-      },
+-      "v51_restart", 3072, nullptr, 1, nullptr);
++  requestSafeRestart();
+   return result;
+ }
+ } // namespace
+ void recordDecision(const EnergyState &e, uint32_t now,
+-                    const std::string &record) {
++                    const char *record, size_t len) {
+   const std::lock_guard guard(stateLock);
+   snapshot = e;
+   sampleAt = now;
+-  latest = record;
+-  if (history && record.size() < recordSize) {
++  latest.assign(record, len);
++  if (history && len < recordSize) {
+     auto *p = history + (cursor++ % records) * recordSize;
+-    memcpy(p, record.c_str(), record.size() + 1);
++    memcpy(p, record, len);
++    p[len] = '\0';
+   }
+ }
+ bool mqttConnected() { return connected.load(); }
+ uint32_t mqttReconnectCount() { return reconnectCount.load(); }
+ 
+@@ -986,10 +984,11 @@ void registerM4(httpd_handle_t server, Authorize auth, Preferences &storage) {
+   else if (storage.getBytesLength("mqtt-prev") == sizeof(candidate) &&
+            storage.getBytes("mqtt-prev", &candidate, sizeof(candidate)) ==
+                sizeof(candidate) &&
+            validBroker(candidate))
+     configured = candidate;
++  latest.reserve(recordSize);
+   history = static_cast<char *>(ps_calloc(records, recordSize));
+   const httpd_uri_t routes[] = {
+       {"/api/v1/telemetry", HTTP_GET, getTelemetry, nullptr},
+       {"/api/v1/ems/decision", HTTP_GET, getDecision, nullptr},
+       {"/api/v1/ems/decisions", HTTP_GET, getDecisions, nullptr},
+diff --git a/src/v51/m4.h b/src/v51/m4.h
+index d7bde21..5ff60fc 100644
+--- a/src/v51/m4.h
++++ b/src/v51/m4.h
+@@ -10,11 +10,11 @@ namespace heliograph::v51 {
+ using Authorize = bool (*)(httpd_req_t *);
+ bool mqttConnected();
+ uint32_t mqttReconnectCount();
+ void registerM4(httpd_handle_t server, Authorize auth, Preferences &storage);
+ void recordDecision(const EnergyState &, uint32_t now,
+-                    const std::string &record);
++                    const char *record, size_t len);
+ void appendPolicyJson(std::ostream &);
+ bool applyPolicy(const std::string &form, uint32_t leaseMs = 0, int cancel = 0);
+ const unsigned char *dashboardPage();
+ size_t dashboardSize();
+ } // namespace heliograph::v51
+diff --git a/src/v51/m5.cpp b/src/v51/m5.cpp
+index aa1d042..3ad122f 100644
+--- a/src/v51/m5.cpp
++++ b/src/v51/m5.cpp
+@@ -10,10 +10,11 @@
+ #include <esp_timer.h>
+ #include <array>
+ #include <algorithm>
+ #include <atomic>
+ #include <cmath>
++#include <cstdarg>
+ #include <cstring>
+ #include <mutex>
+ 
+ namespace heliograph::v51 {
+ namespace {
+@@ -407,10 +408,48 @@ std::string haSummary(bool contents, bool dashboard) {
+             if(!input.messageId.empty())row["message_id"]=input.messageId;
+         }
+     }
+     return encode(d);
+ }
++size_t haSummaryBrief(char* out, size_t cap) {
++    if (!out || !cap) return 0;
++    const std::lock_guard guard(inputMutex);
++    const uint64_t now = esp_timer_get_time() / 1000;
++    const uint8_t usage = lastUsageMask.load();
++    const auto freshAt = [now](const Input& input) {
++        return input.timestamp && now - input.acceptedAt < input.validityMs;
++    };
++    size_t pos = 0;
++    auto appendf = [&](const char* fmt, ...) __attribute__((format(printf, 2, 3))) {
++        if (pos >= cap) return;
++        va_list args;
++        va_start(args, fmt);
++        const int n = vsnprintf(out + pos, cap - pos, fmt, args);
++        va_end(args);
++        if (n > 0) pos += std::min(size_t(n), cap - pos - 1);
++    };
++    appendf("{\"ha_online\":%s", freshAt(inputs.back()) ? "true" : "false");
++    for (size_t idx = 0; idx < inputs.size(); ++idx) {
++        const auto& input = inputs[idx];
++        const bool fresh = freshAt(input);
++        const char* st = fresh ? "valid" : (input.timestamp ? "stale" : "unavailable");
++        const bool used = fresh && ((usage & (1u << idx)) != 0);
++        if (input.timestamp) {
++            const long long ageS = static_cast<long long>(input.initialAge + (now - input.acceptedAt) / 1000);
++            appendf(",\"%s\":{\"status\":\"%s\",\"age_s\":%lld,\"used\":%s,\"accepted\":%u,\"rejected\":%u,\"last_rejection\":\"%s\"}",
++                    input.name, st, ageS, used ? "true" : "false", input.accepted, input.rejected,
++                    input.rejection ? input.rejection : "");
++        } else {
++            appendf(",\"%s\":{\"status\":\"%s\",\"age_s\":null,\"used\":%s,\"accepted\":%u,\"rejected\":%u,\"last_rejection\":\"%s\"}",
++                    input.name, st, used ? "true" : "false", input.accepted, input.rejected,
++                    input.rejection ? input.rejection : "");
++        }
++    }
++    appendf("}");
++    out[pos < cap ? pos : cap - 1] = '\0';
++    return pos;
++}
+ void registerM5(httpd_handle_t server,bool(*auth)(httpd_req_t*)) {
+     authorize=auth;
+     const httpd_uri_t routes[]={
+         {"/api/v1/manual",HTTP_GET,getManual,nullptr},
+         {"/api/v1/manual",HTTP_POST,postManual,nullptr},
+diff --git a/src/v51/m5.h b/src/v51/m5.h
+index 01be116..ac28700 100644
+--- a/src/v51/m5.h
++++ b/src/v51/m5.h
+@@ -20,9 +20,10 @@ ManualResult manualCommand(const char* action, JsonVariantConst payload, const c
+                            unsigned maximumSeconds = 86400);
+ bool acceptHaInput(const char* kind, const char* data, size_t size);
+ void setHaUsage(HaUsageFlags usage);
+ PredictiveInputs readPredictiveInputs(time_t nowUtc, time_t targetDeadlineUtc);
+ std::string haSummary(bool contents, bool dashboard=false);
++size_t haSummaryBrief(char* out, size_t cap);
+ void rejectRetainedHaInput(const char* kind);
+ std::string manualState();
+ void registerM5(httpd_handle_t server, bool(*auth)(httpd_req_t*));
+ }
+diff --git a/src/v51/main.cpp b/src/v51/main.cpp
+index 08cb491..60e4c84 100644
+--- a/src/v51/main.cpp
++++ b/src/v51/main.cpp
+@@ -130,10 +130,10 @@ void loop() {
+                                v51::liveTrialExecuted(), v51::liveTrialAppliedWatts());
+ #else
+         v51::recordEmsDecision(state, decision, lastHeartbeat, sequence, false, std::nullopt);
+ #endif
+     }
+-    v51::tickRemote(remoteReady && watchdogReady && gpio_get_level(kAux) == 0 &&
++    v51::tickRemote(remoteReady && watchdogReady &&
+                     ESP.getPsramSize() == 8 * 1024 * 1024);
+     if (watchdogReady) esp_task_wdt_reset();
+     delay(20);
+ }
+diff --git a/src/v51/remote.cpp b/src/v51/remote.cpp
+index a3f409e..42d95fd 100644
+--- a/src/v51/remote.cpp
++++ b/src/v51/remote.cpp
+@@ -2,10 +2,11 @@
+ #include "remote.h"
+ #include "live_trial.h"
+ #include "transport/v51_read_only.h"
+ #include "clock_service.h"
+ #include "ems_runtime.h"
++#include "live_trial.h"
+ #include "m4.h"
+ #include "m5.h"
+ #include <sstream>
+ 
+ #include <Arduino.h>
+@@ -164,17 +165,70 @@ bool adminMatches(const char *candidate, size_t length) {
+   return adminPassword[0] && length == strlen(adminPassword) &&
+          equalBytes(reinterpret_cast<const uint8_t *>(candidate),
+                     reinterpret_cast<const uint8_t *>(adminPassword), length);
+ }
+ 
+-bool authorized(httpd_req_t *request) {
+-  (void)request;
+-  // Intranet-only deployment: HTTP Basic Auth disabled by user request.
+-  // Signed OTA images still enforce ECDSA-SHA256 verification.
++bool isPrivateLanAuthority(const char *raw) {
++  if (!raw || !*raw) return false;
++  const char *p = raw;
++  if (strncmp(p, "http://", 7) == 0) p += 7;
++  else if (strncmp(p, "https://", 8) == 0) p += 8;
++  char host[64]{};
++  size_t len = 0;
++  while (p[len] && p[len] != ':' && p[len] != '/' && len + 1 < sizeof(host)) {
++    host[len] = p[len];
++    ++len;
++  }
++  host[len] = '\0';
++  if (p[len] && p[len] != ':' && p[len] != '/') return false;
++  if (strcmp(host, "afore-ems.local") == 0 || strcmp(host, "localhost") == 0 ||
++      strcmp(host, "127.0.0.1") == 0 || strncmp(host, "10.", 3) == 0 ||
++      strncmp(host, "192.168.", 8) == 0) {
++    return true;
++  }
++  if (strncmp(host, "172.", 4) == 0) {
++    const int second = atoi(host + 4);
++    return second >= 16 && second <= 31;
++  }
++  return false;
++}
++
++bool authorizedMutation(httpd_req_t *request) {
++  char xrw[32]{};
++  if (httpd_req_get_hdr_value_str(request, "X-Requested-With", xrw,
++                                  sizeof(xrw)) != ESP_OK ||
++      strcmp(xrw, "AforeEMS") != 0) {
++    httpd_resp_set_status(request, "403 Forbidden");
++    httpd_resp_set_type(request, "application/json");
++    httpd_resp_sendstr(request, "{\"error\":\"Missing X-Requested-With: AforeEMS\"}");
++    return false;
++  }
++  char host[80]{};
++  if (httpd_req_get_hdr_value_str(request, "Host", host, sizeof(host)) == ESP_OK &&
++      !isPrivateLanAuthority(host)) {
++    httpd_resp_set_status(request, "403 Forbidden");
++    httpd_resp_set_type(request, "application/json");
++    httpd_resp_sendstr(request, "{\"error\":\"Invalid Host\"}");
++    return false;
++  }
++  char origin[96]{};
++  if (httpd_req_get_hdr_value_str(request, "Origin", origin, sizeof(origin)) == ESP_OK &&
++      !isPrivateLanAuthority(origin)) {
++    httpd_resp_set_status(request, "403 Forbidden");
++    httpd_resp_set_type(request, "application/json");
++    httpd_resp_sendstr(request, "{\"error\":\"Invalid Origin\"}");
++    return false;
++  }
+   return true;
+ }
+ 
++bool authorized(httpd_req_t *request) {
++  if (request->method == HTTP_GET || request->method == HTTP_HEAD)
++    return true;
++  return authorizedMutation(request);
++}
++
+ bool validAdminPassword(const char *value, size_t length) {
+   if (length < kAdminMinLength || length > kAdminMaxLength)
+     return false;
+   bool nonSpace = false;
+   for (size_t i = 0; i < length; ++i) {
+@@ -450,11 +504,11 @@ bool decodeFormValue(const char *input, char *output, size_t size) {
+   output[length] = '\0';
+   return true;
+ }
+ 
+ esp_err_t saveStation(httpd_req_t *request) {
+-  if (!authorized(request))
++  if (!accessPoint && !authorizedMutation(request))
+     return ESP_OK;
+   char form[360]{};
+   char type[80]{};
+   StationSettings settings{};
+   if (httpd_req_get_hdr_value_str(request, "Content-Type", type,
+@@ -481,10 +535,12 @@ esp_err_t saveStation(httpd_req_t *request) {
+   const auto keySize = strlen(settings.password);
+   if (keySize && keySize < 8) {
+     return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST,
+                                "Wi-Fi password too short");
+   }
++  if (!checkNvsWriteRateLimit(request))
++    return ESP_OK;
+   if (preferences.putBytes("station", &settings, sizeof(settings)) !=
+       sizeof(settings)) {
+     return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR,
+                                "NVS save failed");
+   }
+@@ -665,21 +721,22 @@ void manageWifi(uint32_t now) {
+ 
+ void verifyBoot(uint32_t now, bool healthy) {
+   if (bootState.load() != ESP_OTA_IMG_PENDING_VERIFY)
+     return;
+ #ifdef V51_TEST_UNCONFIRMED
+-  if (now - bootStarted > 20000)
++  if (now - bootStarted > 20000) {
++    disarmLiveTrialSync();
+     ESP.restart();
++  }
+ #else
+   const auto resources = sampleSystemResourceSummary();
+   if (now - bootStarted >= kBootStableTime && healthy && server && online &&
+-      sawHealth.load() && mqttConnected() &&
+-      resources.minApplicationStackFreeB >= 1024) {
++      sawHealth.load() && resources.minApplicationStackFreeB >= 1024) {
+     if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
+       bootState.store(ESP_OTA_IMG_VALID);
+-      recordLog("OTA boot confirmed: FC04, MQTT, application stacks and "
+-                "authenticated health check OK");
++      recordLog("OTA boot confirmed: FC04, Wi-Fi STA, application stacks and "
++                "health check OK");
+       return;
+     }
+   }
+ #endif
+   if (now - bootStarted > kBootConfirmTimeout) {
+@@ -741,12 +798,34 @@ bool beginRemote() {
+   if (!station.ssid[0])
+     startFallback();
+   return startHttp();
+ }
+ 
++void requestSafeRestart() { restartRequested.store(true); }
++
++bool checkNvsWriteRateLimit(httpd_req_t *request) {
++  static std::mutex nvsRateMutex;
++  static bool hasWrite = false;
++  static uint32_t lastWriteMs = 0;
++  const uint32_t now = millis();
++  {
++    const std::lock_guard lock(nvsRateMutex);
++    if (hasWrite && (now - lastWriteMs) < 500u) {
++      httpd_resp_set_status(request, "429 Too Many Requests");
++      httpd_resp_set_type(request, "application/json");
++      httpd_resp_sendstr(request, "{\"error\":\"Too Many Requests\"}");
++      return false;
++    }
++    hasWrite = true;
++    lastWriteMs = now;
++  }
++  return true;
++}
++
+ void tickRemote(bool healthy) {
+   if (restartRequested.load()) {
++    disarmLiveTrialSync();
+     delay(250);
+     ESP.restart();
+   }
+   static uint32_t lastResourceSample = 0;
+   const uint32_t now = millis();
+diff --git a/src/v51/remote.h b/src/v51/remote.h
+index 7b302ec..bd91d7e 100644
+--- a/src/v51/remote.h
++++ b/src/v51/remote.h
+@@ -2,10 +2,11 @@
+ #pragma once
+ 
+ #include <array>
+ #include <cstddef>
+ #include <cstdint>
++#include <esp_http_server.h>
+ 
+ namespace heliograph::v51 {
+ constexpr size_t kMaxReportedTasks = 24;
+ 
+ struct TaskResource {
+@@ -77,10 +78,12 @@ struct SystemResources {
+   uint32_t sketchFree = 0;
+ };
+ 
+ bool beginRemote();
+ void tickRemote(bool healthy);
++void requestSafeRestart();
++bool checkNvsWriteRateLimit(httpd_req_t *request);
+ void recordLog(const char *message);
+ void copyManagementPassword(char (&output)[65]);
+ void sampleSystemResources(SystemResources &out);
+ SystemResourceSummary sampleSystemResourceSummary();
+ } // namespace heliograph::v51
+diff --git a/src/v51/shadow_core.h b/src/v51/shadow_core.h
+index dcbe75a..314f955 100644
+--- a/src/v51/shadow_core.h
++++ b/src/v51/shadow_core.h
+@@ -332,15 +332,17 @@ public:
+                            : (pvSample ? std::max(0, int(std::lround(*pvSample))) : -1);
+     const bool haveVoltage = volt && *volt > 0 && *volt <= 1000;
+     const bool voltageSafe =
+         (!p.minVolt && !p.maxVolt) || (haveVoltage && *volt >= p.minVolt &&
+                                        (!p.maxVolt || *volt <= p.maxVolt));
+-    const int effBattW =
+-        (p.surplusDamping == 1 && priorW_ && *priorW_ > 0 &&
+-         effective_ == Strategy::ChargeFirst)
+-            ? std::min(*priorW_, int(std::lround(*batt)))
+-            : int(std::lround(*batt));
++    const int rawBattW = int(std::lround(*batt));
++    int effBattW = rawBattW;
++    if (p.surplusDamping == 1 && priorW_ && *priorW_ > 0 &&
++        effective_ == Strategy::ChargeFirst && rawBattW > *priorW_) {
++      const int maxOvershootW = std::max(50, *priorW_ * 8 / 100);
++      effBattW = rawBattW - std::min(rawBattW - *priorW_, maxOvershootW);
++    }
+     const int surplus = effBattW - int(std::lround(*grid));
+ 
+     const int balance = surplus + p.gridTarget;
+ 
+     // Predictive & seasonal autonomous layer (ACTIVE in SHADOW when
+@@ -581,12 +583,14 @@ private:
+         (ha.todayTotalKwh > 0.0 && ha.todayTotalKwh < double(p.lowSunKwh));
+     const bool forecastDeficit =
+         !pastDeadline && (expectedSurplusKwh < requiredInputKwh);
+     const bool poorSolar =
+         !ha.forecastValid || fogActive || todayLowTotal || forecastDeficit;
+-    const bool lowSunMode = isWinter ? (poorSolar || !tomorrowFavorable)
+-                                     : (poorSolar && !tomorrowFavorable);
++    const bool lowSunMode = isWinter
++        ? (poorSolar || !tomorrowFavorable)
++        : ((!ha.forecastValid && !fogActive) ? false
++                                             : (poorSolar && !tomorrowFavorable));
+     d.lowSunMode = lowSunMode;
+     const bool allowLowSunGentle = !fogActive && ha.forecastValid &&
+                                    soc >= 80.0 && remainingHours > 1.0 &&
+                                    expectedSurplusKwh >= requiredInputKwh * 2.0;
+     const bool keepLowSunGentle = !fogActive && ha.forecastValid &&
+@@ -840,12 +844,13 @@ private:
+     }
+     const int finalUpper =
+         (voltageSafe && soc < p.ceiling && priorW_ &&
+          effective_ == d.strategy && d.strategy == Strategy::ChargeFirst &&
+          !d.gridPermitted && p.surplusOnly && p.surplusDamping == 1 &&
+-         bounded < *priorW_)
+-            ? std::min(p.charge, std::max(*d.upper, selected))
++         bounded > 0 && bounded < *priorW_)
++            ? std::min({p.charge, std::max(*d.upper, selected),
++                        std::max(0, d.surplusW) + 200})
+             : *d.upper;
+     if (finalUpper > *d.upper)
+       d.upper = finalUpper;
+     d.finalWatts = std::clamp(selected, *d.lower, *d.upper);
+     if (!keepCustomReason && selected != *d.finalWatts &&
+diff --git a/tools/v51_ota.py b/tools/v51_ota.py
+index 883a5f8..4b36814 100644
+--- a/tools/v51_ota.py
++++ b/tools/v51_ota.py
+@@ -41,10 +41,11 @@ def main():
+ 
+     before = read_health()
+     upload_headers = {
+         **headers,
+         "Content-Type": "application/octet-stream",
++        "X-Requested-With": "AforeEMS",
+         "X-Firmware-SHA256": digest.hex(),
+         "X-Firmware-Signature": signature.hex(),
+     }
+     with opener.open(urllib.request.Request(base + "ota", image, upload_headers), timeout=130) as reply:
+         print(json.load(reply), "SHA256=" + digest.hex(), flush=True)
+diff --git a/companion/apps/api/src/companion_api/main.py b/companion/apps/api/src/companion_api/main.py
+index 46d50ec..8dc9814 100644
+--- a/companion/apps/api/src/companion_api/main.py
++++ b/companion/apps/api/src/companion_api/main.py
+@@ -988,11 +988,14 @@ async def update_esp32_ems_policy(
+     try:
+         async with httpx.AsyncClient(base_url=cfg.esp32_url, auth=auth, timeout=6.0) as client:
+             r = await client.post(
+                 "/api/v1/ems/policy",
+                 content=form_body,
+-                headers={"Content-Type": "application/x-www-form-urlencoded"},
++                headers={
++                    "Content-Type": "application/x-www-form-urlencoded",
++                    "X-Requested-With": "AforeEMS",
++                },
+             )
+             if not r.is_success:
+                 raise HTTPException(status_code=400, detail=f"ESP32 ha rifiutato i parametri: {r.text[:160]}")
+             return {"ok": True, "updated": list(updates.keys()), "policy": r.json()}
+     except HTTPException:
+@@ -1020,10 +1023,11 @@ async def control_esp32_aux1(
+     try:
+         async with httpx.AsyncClient(base_url=cfg.esp32_url, auth=auth, timeout=6.0) as client:
+             r = await client.post(
+                 "/api/v1/manual",
+                 json={"action": "aux", "payload": payload},
++                headers={"X-Requested-With": "AforeEMS"},
+             )
+             if not r.is_success:
+                 raise HTTPException(status_code=400, detail=f"ESP32 ha rifiutato il comando AUX1: {r.text[:160]}")
+             data = r.json()
+             return {"ok": bool(data.get("accepted", True)), "aux1": data.get("aux1"), "detail": data}

@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: MIT
+#
+# Fast trunk checks: ruff + static analysis, native tests, the layering invariants, embedded-JS
+# syntax, and device-profile schema validation. Runs on every push to main and every pull
+# request. A PR that adds a device profile gets its TOML validated here without a maintainer
+# lifting a finger.
+#
+# The firmware compile lives in its own pull-request-only workflow (firmware.yml), so a push to
+# main posts no firmware check and a release does not rebuild what the PR already built. See
+# that file for the reasoning.
+#
+# Checks only. The ESP32 toolchain cache is warmed by cache-warm.yml, which runs on main for
+# the cache-scoping reason documented there -- it lived here until PR #67 and made this run take
+# twice as long as the checks it reports on, which mattered because tagging a release waits for
+# that conclusion.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Cancel superseded PR runs, never a main-branch run. head_ref is set only on pull_request
+# events, so PR pushes share a group and the older run is cancelled the moment a newer push
+# lands; a push to main falls back to the unique run_id, so every trunk commit runs to
+# completion. (firmware.yml carries the same guard for the builds.)
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint + static analysis
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.platformio
+            ~/.cache/pip
+          key: pio-native-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+
+      - name: Install tools
+        # ruff is PINNED on purpose. Left unpinned it floats to the latest release, whose
+        # default rule set drifts -- a new ruff enabling RUF100/EXE001 failed an unrelated
+        # feature PR on pre-existing tools/ files (2026-07-23). Bumping ruff is now a
+        # deliberate change (raise the pin, fix what it finds) instead of a random red build.
+        run: pip install "platformio==6.2.0" "ruff==0.17.3"
+
+      - name: Ruff (Python tools)
+        run: |
+          ruff check tools/
+          ruff format --check tools/
+
+      - name: Static analysis (cppcheck via pio check)
+        run: pio check -e native --severity=high --fail-on-defect=high
+
+  test:
+    name: Native tests + checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.platformio
+            ~/.cache/pip
+          key: pio-native-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+
+      - name: Install PlatformIO
+        run: pip install "platformio==6.2.0"
+
+      - name: Validate device profiles
+        run: python3 tools/gen_profiles.py --check
+
+      - name: Layering invariants
+        run: bash tools/check_layering.sh
+
+      # The release gate had no gate of its own. It recognised a release tag as /^v[0-9]/ while
+      # release.yml triggers on "v*", so vtest, v-wip and a bare v all built a release with no
+      # version check at all. Run here, on every push, rather than only at tag time -- a broken
+      # gate should surface before the release that needs it.
+      - name: Release version gate self-test
+        run: bash tools/check_version.sh --self-test
+
+      - name: Embedded JS syntax
+        run: python3 tools/check_web_js.py
+
+      # The firmware build runs this too, but that job does not run on every push. Here it is
+      # the only thing standing between a page and its stripped, gzipped copy: the script
+      # refuses to emit if a <script>/<style> tag went missing or the page lost more than 70%
+      # of its bytes, and those are the ways a line-based filter breaks a page quietly.
+      - name: Web assets strip + gzip
+        run: python3 tools/build_web.py
+
+      # Renders the dashboard in the Chrome that ships with the runner image and asserts its
+      # LAYOUT. 0.18.0 shipped a table that broke every row onto a second line and nothing
+      # caught it -- the suite asserts what the page says, never how it comes out.
+      #
+      # No browser is installed here on purpose: the check fails loudly when it cannot find one,
+      # so a runner image that stops shipping Chrome shows up as a red check rather than as a
+      # layout check that quietly stopped rendering anything.
+      - name: Fleet strip layout
+        run: python3 tools/check_dashboard_layout.py
+
+      - name: Canonical measurement ids are enumerable
+        run: python3 tools/check_measurement_ids.py
+
+      - name: Native test suite
+        run: pio test -e native

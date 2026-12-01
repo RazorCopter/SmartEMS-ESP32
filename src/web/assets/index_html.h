@@ -1,0 +1,2829 @@
+// SPDX-License-Identifier: MIT
+//
+// The local web UI. Vanilla HTML/CSS/JS, no framework, no CDN -- a bridge on an isolated
+// network must render fully offline, and a CDN reference would also leak that the device
+// exists to a third party on every page load.
+//
+// Served from PROGMEM rather than LittleFS: it is a few KB, and one fewer moving part during
+// OTA (a filesystem image that can be out of step with the firmware is a real failure mode).
+
+#pragma once
+
+#include <pgmspace.h>
+
+namespace heliograph::web {
+
+inline const char kIndexHtml[] PROGMEM = R"HTML(<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Heliograph</title>
+<!-- The icon ships INSIDE the page rather than as /favicon.ico, which is why there is no
+     route for it. A browser asks for /favicon.ico on its own unless the document names an
+     icon, and that request was reaching a server with no handler for it: a 404 in every
+     visitor's console, on every load, for a file that was never going to exist.
+     A data: URI costs one line in a page that is gzipped into flash, and no second request
+     to a web task that serves one client at a time. SVG so it stays sharp at any size
+     without shipping several rasters.
+     Square linecaps, not round: at 16 px the four DIAGONAL rays do not land on the pixel
+     grid, and rounded ends anti-alias them into pale smudges while the cardinal four stay
+     crisp -- a lopsided blur rather than a sun. Judged by rasterising at 16 px and looking
+     at the pixels, which is not what magnifying the SVG shows: vector art scales cleanly
+     and hides exactly this.
+     Spaces are percent-encoded: a raw space is not legal in a URI, and while every
+     browser tolerates one here, two reviewers read the same line and stopped at it.
+     Thirteen bytes gzipped per page is a cheap answer to that. The amber is the accent from the
+     palette below, set between its dark and light values: one icon has to serve both themes. -->
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2016%2016'%3E%3Ccircle%20cx='8'%20cy='8'%20r='3.4'%20fill='%23e0a028'/%3E%3Cg%20stroke='%23e0a028'%20stroke-width='2'%20stroke-linecap='butt'%3E%3Cpath%20d='M8%201v2M8%2013v2M1%208h2M13%208h2M3.05%203.05l1.4%201.4M11.55%2011.55l1.4%201.4M12.95%203.05l-1.4%201.4M4.45%2011.55l-1.4%201.4'/%3E%3C/g%3E%3C/svg%3E"><style>
+/* Grey surfaces; the colour is the sun's. The accent is amber and stays on the curves, the
+   progress bar, the icon and the outline of a "this one" marker (update available, wizard
+   step), while buttons and links stay neutral, so a control never looks like a reading. Warnings are orange rather than amber for the same
+   reason: the two must not be mistaken for each other at a glance. */
+:root{--bg:#141415;--card:#1b1b1d;--fg:#ededed;--dim:#a1a1a6;--mid:#cfcfd3;--ok:#4cc38a;--bad:#ec5d62;--warn:#f0883e;--acc:#f5b335;--line:#2c2c2f;--hair:#222224}
+@media(prefers-color-scheme:light){:root{--bg:#fafafa;--card:#fff;--fg:#171717;--dim:#5c5c61;--mid:#3a3a3d;--ok:#15803d;--bad:#dc2626;--warn:#c2410c;--acc:#c2820f;--line:#e4e4e7;--hair:#f0f0f2}}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.5 system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--fg)}
+b{font-weight:600}
+a{color:inherit;text-decoration-color:var(--dim);text-underline-offset:2px}a:hover{text-decoration-color:currentColor}
+code{font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
+/* --- chrome ------------------------------------------------------------------------ */
+header{padding:12px 20px;border-bottom:1px solid var(--line);display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+header b{font-size:16px}
+nav{display:flex;gap:4px;padding:8px 20px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+nav button{background:none;border:0;color:var(--dim);padding:6px 12px;margin:0;border-radius:6px;cursor:pointer;font:inherit}
+nav button.on{background:var(--card);color:var(--fg)}
+.chips{display:flex;gap:12px;padding:12px 20px;border-bottom:1px solid var(--line);flex-wrap:wrap;align-items:center}
+.chip{display:inline-flex;align-items:center;gap:8px;font-size:13px;color:var(--dim)}
+/* One centred column for the whole page, chrome included, so the header lines up with the
+   content under it. The borders still run edge to edge; only the contents are held in. */
+header,nav,.chips,main{padding-inline:max(20px,calc((100% - 1040px)/2))}
+main{padding-top:20px;padding-bottom:20px}
+/* --- primitives -------------------------------------------------------------------- */
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px}
+.card.bad{border-color:var(--bad)}.card.warn{border-color:var(--warn)}
+.stack{display:flex;flex-direction:column;gap:12px}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;flex:0 0 auto}
+.dot.ok{background:var(--ok)}.dot.bad{background:var(--bad)}.dot.warn{background:var(--warn)}.dot.off{background:var(--dim)}
+.tag{display:inline-block;font-size:12px;padding:2px 8px;border-radius:6px;border:1px solid var(--line);color:var(--dim);white-space:nowrap}
+.tag.warn{border-color:var(--warn);color:var(--warn)}.tag.bad{border-color:var(--bad);color:var(--bad)}
+.dim{color:var(--dim)}.hide{display:none}.hair{border-top:1px solid var(--line);margin-top:16px;padding-top:16px}
+.k{color:var(--dim);font-size:13px}
+.v{font-size:20px;font-weight:500;margin-top:4px;font-variant-numeric:tabular-nums}
+.u{font-size:13px;color:var(--dim);font-weight:400}
+.hint{font-size:12px;color:var(--dim);margin-top:4px}
+.between{display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap}
+.row{display:flex;justify-content:space-between;gap:16px;padding:4px 0}
+.row span:last-child{font-variant-numeric:tabular-nums}
+.row.rule{border-bottom:1px solid var(--hair)}
+.tiles{display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(200px,1fr))}
+.cols{display:grid;gap:16px;grid-template-columns:repeat(auto-fill,minmax(200px,1fr))}
+.groups{display:grid;gap:20px;grid-template-columns:repeat(auto-fill,minmax(240px,1fr))}
+.fact .k{font-size:12px}.fact div+div{font-size:14px;margin-top:2px;overflow-wrap:anywhere}
+/* --- buttons and fields ------------------------------------------------------------ */
+button{padding:8px 16px;border:0;border-radius:8px;background:var(--fg);color:var(--bg);font:inherit;font-weight:500;cursor:pointer;margin:0}
+button:disabled{opacity:.5;cursor:default}
+button.alt{background:none;border:1px solid var(--line);color:var(--fg)}
+button.danger{background:var(--bad);color:var(--bg)}
+button.dangerAlt{background:none;border:1px solid var(--bad);color:var(--bad)}
+button.sm{padding:6px 12px;font-size:13px;font-weight:400}
+button.pill{padding:4px 8px;font-size:12px;border-radius:6px;font-weight:400}
+button.pill.off{background:none;border:1px solid var(--line);color:var(--dim)}
+.acts{display:flex;gap:8px;flex-wrap:wrap;margin-top:16px}
+label{display:block;font-size:13px;color:var(--dim);margin:12px 0 4px}
+label.check{display:flex;gap:8px;align-items:center;color:var(--fg);font-size:14px;margin:12px 0 0}
+input,select{width:100%;max-width:420px;padding:8px 12px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font:inherit}
+input[type=checkbox]{width:auto}
+input.sh,select.sh{max-width:200px}
+input:disabled,select:disabled{color:var(--dim)}
+select.tiny{width:auto;padding:4px 8px;border-radius:6px;font-size:12px}
+/* --- messages ---------------------------------------------------------------------- */
+.msg{padding:12px;border-radius:8px;margin-top:12px}
+.msg.err{background:color-mix(in srgb,var(--bad) 12%,transparent);border:1px solid var(--bad)}
+.msg.ok{background:color-mix(in srgb,var(--ok) 12%,transparent);border:1px solid var(--ok)}
+.msg.warn{background:color-mix(in srgb,var(--warn) 12%,transparent);border:1px solid var(--warn)}
+.banner{margin:16px max(20px,calc((100% - 1040px)/2)) 0;background:color-mix(in srgb,var(--bad) 12%,transparent);border:1px solid var(--bad);border-radius:12px;padding:12px 16px}
+.note{display:flex;align-items:center;gap:8px;margin-top:12px;padding:8px 12px;border:1px solid var(--line);border-radius:8px;font-size:13px}
+.note.ok{border-color:var(--ok)}
+/* --- live -------------------------------------------------------------------------- */
+.hero{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:24px;align-items:end}
+.big{font-size:56px;font-weight:500;letter-spacing:-.02em;line-height:1.05;font-variant-numeric:tabular-nums}
+.bar{margin-top:8px;height:6px;background:var(--card);border:1px solid var(--line);border-radius:99px;overflow:hidden}
+svg{display:block}
+.totals{display:flex;gap:24px;margin-top:8px;flex-wrap:wrap}
+.fleetrow{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;display:flex;flex-wrap:wrap;gap:16px;align-items:center}
+.fleetrow.bad{border-color:var(--bad)}
+.fleetrow .name{flex:1 1 200px;min-width:0}
+.fleetrow .mini{flex:0 1 150px;min-width:90px}
+.fleetrow .num{flex:0 1 90px;text-align:right}
+.fleetrow .num b{font-size:20px;font-weight:500;font-variant-numeric:tabular-nums;display:block}
+.fleetrow .when{flex:0 1 140px;text-align:right;font-size:13px}
+.soc{display:flex;align-items:center;gap:16px;margin-top:12px;flex-wrap:wrap}
+.soc .pct{font-size:32px;font-weight:500;font-variant-numeric:tabular-nums}
+.soc .track{flex:1 1 200px;min-width:160px}
+.soc .track>.bar2{height:10px;background:var(--bg);border:1px solid var(--line);border-radius:99px;overflow:hidden}
+/* --- log --------------------------------------------------------------------------- */
+#logbox{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:12px;
+  font:12px/1.7 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-all;
+  max-height:320px;overflow-y:auto;margin-top:12px}
+#logbox .lw{color:var(--warn)}#logbox .le{color:var(--bad)}
+table{width:100%;border-collapse:collapse;font-size:14px;margin-top:8px}
+td,th{text-align:left;padding:8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--dim);font-weight:500;font-size:13px}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+tr:last-child td{border-bottom:0}
+.prog{display:none;height:8px;max-width:420px;margin-top:12px;border:1px solid var(--line);border-radius:99px;overflow:hidden}
+.prog>div{height:100%;width:0%;background:var(--acc)}
+dialog{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:12px;padding:20px;width:90%;max-width:340px}
+dialog::backdrop{background:#000a}
+/* Visually hidden, still read. The two live regions below are the page's only voice for a
+   screen reader: every result message (say() with a class) and every banner goes through them. */
+.sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+</style></head><body>
+<div id="srs" class="sr" role="status"></div><div id="sra" class="sr" role="alert"></div>
+
+<header><b>Heliograph</b>
+<span id="host" class="dim" style="font-size:12px"></span>
+<span style="flex:1"></span>
+<button id="pending" class="tag warn hide" style="cursor:pointer;background:none" onclick="goTab('bridge')"></button>
+<a id="updbadge" class="tag hide" href="#" onclick="gotoUpdate();return false" style="border-color:var(--acc);color:var(--fg);text-decoration:none">update available</a>
+<span id="ver" class="dim" style="font-size:12px"></span></header>
+
+<nav>
+<button data-t="live" class="on">Live</button>
+<button data-t="inv">Inverters</button>
+<button data-t="int">Integrations</button>
+<button data-t="health">Health</button>
+<button data-t="bridge">Bridge</button>
+</nav>
+
+<div class="chips" id="chips"></div>
+<div id="banner" class="banner hide"></div>
+
+<main>
+<section id="live"></section>
+<section id="inv" class="hide"></section>
+<section id="int" class="hide"></section>
+<section id="health" class="hide"></section>
+<section id="bridge" class="hide"></section>
+</main>
+
+<dialog id="authdlg" aria-labelledby="authttl">
+<form method="dialog">
+<b id="authttl">Admin sign-in</b>
+<div id="autherr" class="msg err hide" role="alert">Not accepted. Check the username too — it is only
+<b>admin</b> if you never changed it.</div>
+<label for="authu">Username</label>
+<input id="authu" autocomplete="username" autocapitalize="none" autocorrect="off"
+       spellcheck="false" required value="admin">
+<label for="authpw">Password</label>
+<input id="authpw" type="password" autocomplete="current-password" required autofocus>
+<div class="acts">
+<!-- type=button: implicit submission picks the FIRST submit button, so a submit-type Cancel
+     made Enter in the password field mean "cancel". -->
+<button type="button" class="alt" onclick="this.closest('dialog').close('cancel')">Cancel</button>
+<button value="ok">Unlock</button>
+</div>
+</form>
+</dialog>
+
+<script>
+'use strict';
+const $=s=>document.querySelector(s[0]==='#'||s[0]==='.'?s:'#'+s);
+const esc=s=>String(s??'').replace(/[<>&"']/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":'&#39;'}[c]));
+// null must never render as 0 -- that is why the firmware sends null in the first place.
+// Grouped like sp(), so 36 494.1 kWh on Live matches 14 522 on Health. Only the integer part:
+// the decimals are never grouped.
+const fmt=(v,d=1)=>{if(v===null||v===undefined)return '—';const [i,f]=Number(v).toFixed(d).split('.');return sp(i)+(f?'.'+f:'');};
+// esc() makes a URL safe to SIT in an attribute; it does not make it safe to FOLLOW.
+// javascript: and data: survive HTML-escaping intact and run on click. Only http(s)
+// is linked; anything else renders as plain text, which is the honest failure -- the
+// reader still sees what the feed offered without the page offering to run it.
+const safeUrl=u=>{if(!u)return null;  // String(null) would resolve to a link reading "null"
+  try{const p=new URL(String(u),location.href).protocol;
+  return p==='http:'||p==='https:'?String(u):null}catch(e){return null}};
+const sp=n=>String(n).replace(/\B(?=(\d{3})+(?!\d))/g,'\u2009');
+const up=s=>s<3600?Math.floor(s/60)+' m':s<86400?(s/3600).toFixed(1)+' h':Math.floor(s/86400)+' d '+Math.round(s%86400/3600)+' h';
+const kb=b=>b===null||b===undefined?'—':sp(Math.round(b/1024))+' kB';
+// esp_reset_reason_t, in enum order (ESP-IDF esp_system.h). A code past the end prints as one.
+const RESETS=['unknown','power-on','reset pin','software restart','crash','interrupt watchdog',
+  'task watchdog','other watchdog','deep sleep','brownout','SDIO','USB','JTAG','eFuse error',
+  'power glitch','CPU lockup'];
+// An OTA ends in esp_restart(), so the chip reports a plain software restart. The boot
+// breadcrumb says better: previous_firmware is what ran before this boot, and when it differs
+// from what runs now, this boot was the update (seen live after 0.31.2 -> 0.31.4: "software
+// restart" where anyone would expect "update"). Only on code 3 -- a USB flash resets differently.
+const why=(r,d)=>{
+  if(r===null||r===undefined)return '—';
+  const was=d.previous_firmware, now=(d.firmware_version||'').split(' ')[0];
+  if(r===3&&was&&now&&was!==now)return 'update from '+was;
+  return Number.isInteger(r)&&RESETS[r]||'code '+r;
+};
+
+let tab='live', panel=null, logFilter='all', logPaused=false;
+let S=null;              // last /api/v1/status
+let cfg=null, drivers=null;
+const devCache={}, measCache={};
+
+const TABS=[...document.querySelectorAll('nav button')].map(b=>b.dataset.t);
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>goTab(b.dataset.t));
+function goTab(name){
+  tab=name;panel=null;
+  document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on',x.dataset.t===name));
+  TABS.forEach(t=>$('#'+t).classList.toggle('hide',t!==name));
+  paint();refresh();
+}
+/// Opens/closes an in-card panel. One at a time: two open forms on one screen is how a value
+/// gets typed into the wrong section.
+function togglePanel(id){panel=panel===id?null:id;devDraft=null;paint()}
+
+// Attribute-borne DATA, never attribute-borne CODE. The browser HTML-decodes an attribute
+// value before the JS parser compiles an inline handler, so a quote that esc() turned into
+// &#39; is a quote again by the time it runs -- and a device id here is driverId + '-' +
+// the serial number the inverter reported over RS485, filtered only to printable ASCII.
+// An apostrophe in that serial used to close the string and run whatever followed, in the
+// admin's authenticated session, with the Basic-auth token sitting in sessionStorage.
+//
+// data-* values are read back with getAttribute, which yields the decoded string and never
+// executable text, so the same bytes are inert. One delegated listener on document also
+// survives every innerHTML repaint, which per-element handlers do not.
+//
+// tools/check_web_js.py fails the build if ${...} ever appears inside an on* attribute
+// again -- the shape is what was wrong, so the shape is what is banned.
+document.addEventListener('click',e=>{
+  const t=e.target.closest('[data-act]');
+  if(!t)return;
+  const a=t.getAttribute('data-act'), v=t.getAttribute('data-val')||'';
+  if(a==='panel')togglePanel(v);
+  else if(a==='tab-panel'){goTab(t.getAttribute('data-tab'));togglePanel(v)}
+  else if(a==='remove-extra')removeExtraAt(Number(v));
+  else if(a==='save-device')saveDevice(Number(v));
+  else if(a==='log-filter'){logFilter=v;loadLogs(true)}
+  else if(a==='wiz-pick')wizPick(v,JSON.parse(t.getAttribute('data-opts')||'{}'));
+});
+
+// ---------------- admin auth ----------------
+// fetch() never raises the browser's Basic-auth dialog: a 401 is just a 401. So ask once, keep
+// it for the tab only, and send the header ourselves.
+function authHeader(){const c=sessionStorage.getItem('hg_auth');return c?{'Authorization':'Basic '+c}:{}}
+function clearAuth(){sessionStorage.removeItem('hg_auth')}
+let authPrompt=null;
+async function askAuth(retry){
+  if(authPrompt){if(retry){$('#autherr').classList.remove('hide');$('#authpw').setAttribute('aria-describedby','autherr')}return authPrompt}
+  const remembered=sessionStorage.getItem('hg_user');
+  authPrompt=new Promise(resolve=>{
+    const d=$('#authdlg'),p=$('#authpw'),un=$('#authu'),err=$('#autherr');
+    un.value=remembered||'admin';
+    err.classList.toggle('hide',!retry);
+    // Described by the error only while it shows: a description is read even from a hidden
+    // element, so a permanent reference would greet every first sign-in with "Not accepted".
+    if(retry)p.setAttribute('aria-describedby','autherr');else p.removeAttribute('aria-describedby');
+    p.value='';d.returnValue='';
+    d.onclose=()=>{
+      const u=un.value.trim()||'admin';
+      const ok=d.returnValue==='ok'&&p.value!=='';
+      // UTF-8, not btoa()'s Latin-1: the firmware compares the UTF-8 bytes it stored, so a
+      // password with é/ë/ü could otherwise never authenticate.
+      if(ok){
+        sessionStorage.setItem('hg_auth',
+          btoa(String.fromCharCode(...new TextEncoder().encode(u+':'+p.value))));
+        sessionStorage.setItem('hg_pending',u);
+      }
+      p.value='';resolve(ok);
+    };
+    d.showModal();
+  });
+  try{return await authPrompt}finally{authPrompt=null}
+}
+// Only promote a username a request has actually proven, so the next prompt offers the last
+// name the device accepted rather than the last one typed.
+function rememberUser(){const u=sessionStorage.getItem('hg_pending');if(u)sessionStorage.setItem('hg_user',u)}
+const authCancelled=()=>({ok:false,status:0,cancelled:true,
+  json:async()=>({error:{code:'cancelled',message:'Admin password required.'}}),text:async()=>'',
+  headers:{get:()=>null}});
+const httpWhy=r=>r.cancelled?'cancelled (admin password required)':'HTTP '+r.status;
+// timeoutMs, when given, bounds each request on its own: a single AbortSignal would also count
+// the time someone spends typing into the password dialog between the two fetches.
+async function authFetch(url,{timeoutMs,...opts}={}){
+  const go=()=>fetch(url,{...opts,headers:{...(opts.headers||{}),...authHeader()},
+    ...(timeoutMs?{signal:AbortSignal.timeout(timeoutMs)}:{})});
+  if(!sessionStorage.getItem('hg_auth')&&!await askAuth(false))return authCancelled();
+  const used=sessionStorage.getItem('hg_auth');
+  let r=await go();
+  if(r.status===401){
+    // Only discard what THIS request used: two tabs can be in flight with the same bad
+    // credentials, and the second 401 must not wipe the ones just accepted.
+    if(sessionStorage.getItem('hg_auth')===used){
+      clearAuth();
+      if(!await askAuth(true))return authCancelled();
+    }
+    r=await go();
+  }
+  if(r.status!==401)rememberUser();
+  return r;
+}
+async function getJson(url){
+  // A timeout, because refresh() runs one pass at a time: a reply that never comes (a
+  // half-dead WiFi socket can hang for minutes) would otherwise hold that pass open and freeze
+  // every tab. 10 s is several times the slowest /status measured on the prod bridge.
+  const r=await fetch(url,{signal:AbortSignal.timeout(10000)});
+  // fetch does not reject on 5xx, and the error body is valid JSON -- rendering it would
+  // fabricate a device with undefined everything, or a measurement count of 0, which is the
+  // wrong-register-map tell.
+  if(!r.ok)throw new Error('HTTP '+r.status);
+  return r.json();
+}
+
+// ---------------- session history for the sparkline ----------------
+// The bridge stores no time series and gains no endpoint for this. Samples come from the
+// /api/v1/status payload the page already fetches, and live in sessionStorage so a reload keeps
+// the curve. Capped, so a tab left open for a week cannot grow without bound.
+const HMAX=720;
+let hist=(()=>{try{return JSON.parse(sessionStorage.getItem('hg_hist')||'{}')}catch(e){return{}}})();
+let histSaveDue=0;
+function record(key,watts){
+  if(watts===null||watts===undefined)return;
+  const a=hist[key]||(hist[key]=[]);
+  a.push(Math.round(watts));
+  if(a.length>HMAX)a.splice(0,a.length-HMAX);
+}
+function saveHist(){
+  const now=Date.now();
+  if(now<histSaveDue)return;
+  histSaveDue=now+20000;
+  try{sessionStorage.setItem('hg_hist',JSON.stringify(hist))}catch(e){}
+}
+/// An SVG polyline of one history series. Below two points it says so instead of drawing: a
+/// single sample is a dot pretending to be a trend.
+///
+/// A LINE, never a filled area, and there is no option to make it one. An area implies
+/// integrating from zero across a whole span, and this series starts whenever the page was
+/// opened: filling it drew a vertical wall up at the left edge and a cliff down at the right,
+/// neither of which is a reading. Keeping a `fill` option next to that paragraph would leave
+/// the footgun loaded beside the warning.
+///
+/// The horizontal axis is SAMPLES, not time. Refreshes are event-driven while the bridge's
+/// event stream is up, so the spacing follows the poll, and a gap in the readings shortens the
+/// curve rather than flattening it.
+function spark(key,w,h,opts={}){
+  const a=hist[key]||[];
+  if(a.length<2)return `<div class="hint" style="height:${h}px">Collecting…</div>`;
+  const max=Math.max(...a,1)*1.08, pad=2;
+  const pts=a.map((y,i)=>((i/(a.length-1))*w).toFixed(1)+','+(h-pad-(y/max)*(h-pad)).toFixed(1));
+  return `<svg class="spark" width="100%" height="${h}" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
+    <polyline points="${pts.join(' ')}" fill="none" stroke="${opts.stroke||'var(--acc)'}" stroke-width="${opts.weight||2}" stroke-linejoin="round"></polyline>
+    ${opts.base?`<line x1="0" y1="${h-1}" x2="${w}" y2="${h-1}" stroke="var(--line)" stroke-width="1"></line>`:''}
+  </svg>`;
+}
+function bar(pct,colour){
+  return `<div class="bar"><svg width="100%" height="6" viewBox="0 0 100 6" preserveAspectRatio="none">
+    <rect x="0" y="0" width="${Math.max(0,Math.min(100,pct)).toFixed(1)}" height="6" fill="${colour||'var(--acc)'}"></rect></svg></div>`;
+}
+/// Where a state of charge stops being comfortable. Named because they are a judgement, not a
+/// measurement, and a reader should find them stated once rather than inferred from two
+/// literals inside a ternary.
+const SOC_LOW=20, SOC_HALF=50;
+/// The charge bar's colour, which follows the LEVEL and nothing else.
+///
+/// It used to follow the DIRECTION: the same variable coloured the bar and the charging/
+/// discharging line, so a full battery that happened to be charging drew a red bar. The two
+/// answer different questions -- "how much is left" and "which way is it going" -- and one
+/// colour could only ever answer one of them.
+///
+/// Unknown is not empty, and the colour says so even though nobody can currently see it: an
+/// unknown state of charge draws a rect of zero width, so the fill is invisible either way --
+/// what actually separates "we were not told" from "critically low" on screen is the em dash
+/// the percentage renders instead of a 0. Measured, not assumed (review, 2026-07-29).
+///
+/// The branch stays because emitting var(--bad) for a value nobody supplied is wrong wherever
+/// it ends up, and because the day this bar grows a minimum-width sliver so an empty battery is
+/// still visible, that sliver would be red for a reading that does not exist.
+function socColour(pct){
+  if(pct===null||pct===undefined)return 'var(--dim)';
+  return pct<SOC_LOW?'var(--bad)':pct<SOC_HALF?'var(--warn)':'var(--ok)';
+}
+
+// ---------------- canonical measurements ----------------
+// Label, group and decimals per id ('flag' for a yes/no). Order here IS the order on screen.
+// Units are NOT here -- they arrive with each reading, so only one place decides what a watt is
+// called.
+// A new id in measurement.h without a row here is caught by tools/check_measurement_ids.py.
+const MEAS=[
+  ['ac.power.total','AC power','H',0],
+  ['energy.today','Today','H',2],
+  ['energy.total','Total','H',1],
+  ['battery.soc','State of charge','H',0],
+  ['ac.phase_l1.voltage','Voltage L1','AC',1],
+  ['ac.phase_l2.voltage','Voltage L2','AC',1],
+  ['ac.phase_l3.voltage','Voltage L3','AC',1],
+  ['ac.phase_l1.current','Current L1','AC',1],
+  ['ac.phase_l2.current','Current L2','AC',1],
+  ['ac.phase_l3.current','Current L3','AC',1],
+  ['ac.phase_l1.power','Power L1','AC',0],
+  ['ac.phase_l2.power','Power L2','AC',0],
+  ['ac.phase_l3.power','Power L3','AC',0],
+  ['ac.frequency','Frequency','AC',2],
+  ['dc.mppt_1.voltage','MPPT 1 voltage','DC / MPPT',1],
+  ['dc.mppt_1.current','MPPT 1 current','DC / MPPT',1],
+  ['dc.mppt_1.power','MPPT 1 power','DC / MPPT',0],
+  ['dc.mppt_2.voltage','MPPT 2 voltage','DC / MPPT',1],
+  ['dc.mppt_2.current','MPPT 2 current','DC / MPPT',1],
+  ['dc.mppt_2.power','MPPT 2 power','DC / MPPT',0],
+  ['dc.mppt_3.voltage','MPPT 3 voltage','DC / MPPT',1],
+  ['dc.mppt_3.current','MPPT 3 current','DC / MPPT',1],
+  ['dc.mppt_3.power','MPPT 3 power','DC / MPPT',0],
+  ['dc.mppt_4.voltage','MPPT 4 voltage','DC / MPPT',1],
+  ['dc.mppt_4.current','MPPT 4 current','DC / MPPT',1],
+  ['dc.mppt_4.power','MPPT 4 power','DC / MPPT',0],
+  ['dc.mppt_5.voltage','MPPT 5 voltage','DC / MPPT',1],
+  ['dc.mppt_5.current','MPPT 5 current','DC / MPPT',1],
+  ['dc.mppt_5.power','MPPT 5 power','DC / MPPT',0],
+  ['dc.power.total','DC power total','DC / MPPT',0],
+  ['battery.power','Power','Battery',0],
+  ['battery.charge_power','Charging','Battery',0],
+  ['battery.discharge_power','Discharging','Battery',0],
+  ['battery.voltage','Voltage','Battery',1],
+  ['battery.current','Current','Battery',1],
+  ['battery.temperature','Temperature','Battery',1],
+  ['battery.energy_charged','Energy charged','Battery',2],
+  ['battery.energy_discharged','Energy discharged','Battery',2],
+  ['battery.port_1.soc','Port 1 state of charge','Battery',0],
+  ['battery.port_1.power','Port 1 power','Battery',0],
+  ['battery.port_1.voltage','Port 1 voltage','Battery',1],
+  ['battery.port_1.current','Port 1 current','Battery',1],
+  ['battery.port_1.temperature','Port 1 temperature','Battery',1],
+  ['battery.port_2.soc','Port 2 state of charge','Battery',0],
+  ['battery.port_2.power','Port 2 power','Battery',0],
+  ['battery.port_2.voltage','Port 2 voltage','Battery',1],
+  ['battery.port_2.current','Port 2 current','Battery',1],
+  ['battery.port_2.temperature','Port 2 temperature','Battery',1],
+  ['grid.import_power','Importing','Grid',0],
+  ['grid.export_power','Exporting','Grid',0],
+  ['grid.power','Net flow','Grid',0],
+  ['grid.connected','Grid relay','Grid','flag'],
+  ['load.power','House load','Grid',0],
+  ['inverter.temperature','Temperature','Device',1],
+  ['inverter.operating_hours','Operating hours','Device',0],
+];
+const LABEL={};for(const [id,label,,dec] of MEAS)LABEL[id]={label,dec};
+/// A channel is shown when the payload carries its KEY, not when it carries a value: a present
+/// key means "this inverter has this", a null value means "not right now". Filtering on the
+/// value makes rows appear and vanish as readings go stale.
+function shown(m,id){return m&&m[id]!==undefined}
+function reading(m,id){
+  const r=m[id];if(!r)return '—';
+  const d=(LABEL[id]||{}).dec??1;
+  if(r.value===null||r.value===undefined)return '—';
+  return d==='flag'?(r.value?'Closed':'Open'):(fmt(r.value,d)+' '+(r.unit||'')).trim();
+}
+/// The detail groups for one device's measurement map. Empty groups are not rendered: a heading
+/// over nothing is an empty card in a different shape.
+function groupsFor(m,skipHeadline){
+  const seen=new Set();let html='';
+  for(const [,,group] of MEAS){
+    if(seen.has(group))continue;
+    if(group==='H'&&skipHeadline)continue;
+    seen.add(group);
+    const rows=MEAS.filter(([id,,g])=>g===group&&shown(m,id))
+      .map(([id,label])=>`<div class="row rule"><span class="dim">${esc(label)}</span><span>${esc(reading(m,id))}</span></div>`);
+    if(rows.length)html+=`<div><div class="k" style="margin-bottom:6px">${esc(group==='H'?'Headline':group)}</div>${rows.join('')}</div>`;
+  }
+  return html?`<div class="groups">${html}</div>`:'';
+}
+
+// ---------------- header, chips, banner ----------------
+function paintChrome(){
+  if(!S)return;
+  const b=S.bridge, d=S.device, fleet=S.devices||[], tot=S.totals||{};
+  const answering=tot.devices_answering??0;
+  const expected=b.devices_configured??(tot.devices_polled??fleet.length);
+  const multi=isFleet(S);
+  // location.hostname when the payload does not carry one: this is a label, and the address the
+  // page was reached at is never wrong for it.
+  $('#host').textContent=b.hostname?b.hostname+'.local':location.hostname;
+  $('#ver').textContent='v'+b.firmware_version;
+  const chip=(cls,text)=>`<span class="chip"><span class="dot ${cls}"></span>${text}</span>`;
+  // Green means ALL of them are answering; anything less is red. An orange "some" is a state you
+  // learn to ignore. With one device this is the header it has always been, stale tag included.
+  const inv=multi
+    ?chip(answering===expected?'ok':'bad',`Inverters ${esc(answering)}/${esc(expected)} answering`)
+    // Orange, not red, and no stale/no-data tags: a bridge nobody has configured is not failing
+    // at anything. It wants attention, which is what orange says, and the wiring alarm belongs
+    // to a bus somebody has actually connected.
+    :neverConfigured()?chip('warn','No inverter set up yet')
+    :chip(d.online?'ok':'bad','Inverter'+(d.data_stale?' <span class="tag">stale</span>':'')+
+       (d.data_valid?'':' <span class="tag">no data</span>'));
+  $('#chips').innerHTML=inv+
+    chip(b.wifi_connected?'ok':'bad','WiFi '+(b.wifi_rssi_dbm!=null?b.wifi_rssi_dbm+' dBm':'not connected'))+
+    chip(b.mqtt_connected?'ok':'off',b.mqtt_connected?'MQTT to '+esc((cfg&&cfg.mqtt&&cfg.mqtt.host)||'broker'):'MQTT off')+
+    chip(b.modbus_listening?'ok':'off','Modbus TCP · '+(b.modbus_clients??0)+' clients');
+  // One line that must be visible from any tab: a configured device is not running. Detail
+  // stays on the Inverters tab; this only says look there.
+  const problems=(b.device_problems||[]).length, started=b.devices_started;
+  const el=$('#banner');
+  if(b.devices_configured!==undefined&&started!==undefined&&(problems||started<b.devices_configured)){
+    el.innerHTML=`<div><b>${esc(started)} of ${esc(b.devices_configured)} configured inverters started.</b></div>
+      <div style="color:var(--mid);font-size:14px;margin-top:4px">The other inverters answer on this bus, so the bridge and the line speed are fine — which narrows it down.
+      <a href="#" onclick="goTab('inv');return false">Three things to check →</a></div>`;
+    showBanner(el,false);
+  }else{el.classList.add('hide');delete el.dataset.said}
+}
+
+// ---------------- Live ----------------
+/// Whether this bridge is a fleet, decided in ONE place.
+///
+/// It was decided in two, and they disagreed. The sparkline chose its source by
+/// `devices.length > 1` while the headline chose its layout by devices_configured -- so a
+/// bridge with two inverters configured and one of them not yet answering drew a curve of a
+/// single inverter's output under a heading that said "all inverters stacked". Invisible while
+/// it lasts, because one answering device makes the two numbers equal. Then the second one
+/// starts replying, the series switches source mid-curve, and the chart shows a step that never
+/// happened -- in exactly the scenario the diagnosis card exists to get people out of
+/// (review, 2026-07-28).
+function isFleet(s){
+  const tot=s.totals||{}, fleet=s.devices||[];
+  const polled=tot.devices_polled??fleet.length;
+  const expected=(s.bridge||{}).devices_configured??polled;
+  return expected>1||polled>1;
+}
+/// True when nobody has ever told this bridge what it is connected to.
+///
+/// The setup portal saves a network and an admin password and nothing else, so `driver.id`
+/// stays empty on a bridge that has just been provisioned. The firmware then starts its
+/// highest-priority driver anyway -- something has to be polled -- and that device never
+/// answers, because no inverter has been chosen, let alone wired.
+///
+/// Without this the first screen after setup accused the owner of a wiring fault: three named
+/// causes, A/B swapped at the top, for a bus they had not touched yet. The diagnosis is right
+/// for a bridge someone has connected something to and wrong for one still in its box, and the
+/// two look identical from the poll results alone -- the difference is only in the config.
+///
+/// Undefined while cfg is still loading, and that is deliberate: "we have not asked yet" must
+/// not flash a first-run panel at somebody with four working inverters.
+function neverConfigured(){
+  if(!cfg||!S)return false;
+  if(((cfg.driver||{}).id||'')||((cfg.additional_devices||[]).length))return false;
+  // AND nothing is answering. An empty driver.id is a legitimate, documented setting -- "let
+  // the firmware pick the highest-priority driver" -- so a bridge wired to the inverter that
+  // driver happens to serve works perfectly with this field never filled in. Reading the config
+  // alone hid a fleet producing 1850 W behind "no inverter set up yet", which is a worse lie
+  // than the wiring accusation it replaced (review, 2026-07-29: found by rendering it).
+  if((S.totals||{}).devices_answering)return false;
+  return (S.device||{}).last_successful_poll_seconds_ago==null;
+}
+/// The one thing to do next, said once and shown wherever the reader happens to be.
+/// `here` is true when the Inverters tab is drawing it. That tab already carries the heading
+/// and is already where the second button would send you, so it gets neither -- a card that
+/// repeats the title above it and offers to take you where you are reads like a bug.
+function firstRunCard(here){
+  return `<div class="card" style="margin-top:20px">
+    ${here?'':'<div style="font-size:16px;font-weight:600">No inverter set up yet</div>'}
+    <div class="hint" style="margin-top:6px">The bridge is on your network and reachable — that
+      part is done. What it does not know yet is what is on the other end of the RS485 pair.</div>
+    <div class="hint" style="margin-top:8px">Wire A, B and ground to the inverter first, then let
+      the bridge look for it. Discovery listens at each driver's own line speed and reports what
+      answered; nothing is written to the inverter and nothing is changed until you confirm.</div>
+    <div class="acts"><button data-act="${here?'panel':'tab-panel'}" data-tab="inv" data-val="wiz">Find my inverter</button>
+      ${here?'':'<button class="alt" onclick="goTab(\'inv\')">Open the Inverters tab</button>'}</div>
+  </div>`;
+}
+function paintLive(){
+  if(!S)return;
+  // Before anything else: a bridge nobody has configured has no production to lead with, and a
+  // headline dash over an empty page is not an answer to "what now".
+  if(neverConfigured()){$('#live').innerHTML=firstRunCard(false);return}
+  const b=S.bridge, d=S.device, m=S.measurements||{}, fleet=S.devices||[], tot=S.totals||{};
+  const expected=b.devices_configured??(tot.devices_polled??fleet.length);
+  const multi=isFleet(S);
+  let h='';
+  if(multi){
+    const answering=tot.devices_answering??0;
+    const short=answering!==expected;
+    h+=`<div class="hero">
+      <div>
+        <div class="k">Output now · all inverters</div>
+        <div style="display:flex;align-items:baseline;gap:8px;margin-top:2px">
+          <span class="big">${esc(sp(Math.round(tot.ac_power_w??0)))}</span><span style="font-size:20px" class="dim">W</span></div>
+        <div class="hint" style="margin-top:2px${short?';color:var(--bad)':''}">${
+          short?`${esc(answering)} of ${esc(expected)} inverters answering — this total is short`
+               :`${esc(expected)} of ${esc(expected)} inverters answering`}</div>
+      </div>
+      <div>
+        <div class="between"><span class="k">Today, all inverters stacked</span><span class="hint" style="margin:0">held in this browser</span></div>
+        ${spark('all',460,76,{base:true})}
+        <div class="totals">
+          <div><div class="v">${fmt(tot.energy_today_kwh,2)}<span class="u"> kWh</span></div><div class="hint">today${
+            tot.energy_today_devices!==expected?', '+esc(tot.energy_today_devices??0)+' of '+esc(expected)+' reporting':''}</div></div>
+          <div><div class="v">${esc(sp(Math.round(tot.energy_total_kwh??0)))}<span class="u"> kWh</span></div><div class="hint">lifetime</div></div>
+        </div>
+      </div></div>`;
+  }else{
+    const now=(m['ac.power.total']||{}).value;
+    const rated=b.rated_power_w||null;   // absent on most drivers; the bar is then omitted
+    // ac.power.total is the AC side of the inverter, not the panels. On a plain PV inverter the
+    // two are the same thing; on a hybrid, at night, that power comes out of the battery, and
+    // a label saying "production" showed battery discharge as solar. Same battery test as the
+    // battery card below, so the two cannot disagree. The fleet hero above sums every device,
+    // hybrids included, so it never says production at all.
+    const heroLabel=shown(m,'battery.soc')||shown(m,'battery.power')?'Inverter output now':'Producing now';
+    h+=`<div class="hero">
+      <div>
+        <div class="k">${heroLabel}</div>
+        <div style="display:flex;align-items:baseline;gap:8px;margin-top:2px">
+          <span class="big">${esc(now==null?'—':sp(Math.round(now)))}</span><span style="font-size:20px" class="dim">W</span></div>
+        ${rated?bar((now||0)/rated*100)+`<div class="hint">${Math.round((now||0)/rated*100)}% of this inverter's ${esc(sp(rated))} W</div>`:''}
+        <div class="hint">${d.online?'Last reply '+esc(d.last_successful_poll_seconds_ago??'—')+' s ago':'<span style="color:var(--bad)">not replying</span>'}${
+          S.status_text?' · '+esc(S.status_text):''}</div>
+      </div>
+      <div>
+        <div class="between"><span class="k">Today</span><span class="hint" style="margin:0">in this browser only</span></div>
+        ${spark('all',460,72,{base:true})}
+        <div class="totals">
+          <div><div class="v">${reading(m,'energy.today')}</div><div class="hint">today</div></div>
+          <div><div class="v">${reading(m,'energy.total')}</div><div class="hint">lifetime</div></div>
+          ${shown(m,'inverter.temperature')?`<div><div class="v">${reading(m,'inverter.temperature')}</div><div class="hint">inverter</div></div>`:''}
+        </div>
+      </div></div>`;
+  }
+  // Battery, when any device reports one. Direction is carried by an ARROW as well as a colour,
+  // so it survives a reader who cannot tell red from green, and the sign of the number never
+  // has to be decoded.
+  //
+  // EITHER channel brings the card up, not both. No shipped profile maps power without a state
+  // of charge -- checked, 2026-07-29 -- but profiles are added a TOML row at a time and a half
+  // mapped one is the ordinary intermediate state, not an exotic case. A contributor who maps
+  // the obvious power register before hunting down the SoC block then sees the card with "— %"
+  // where the number goes, which says what is missing; requiring both would have shown them
+  // nothing at all and read as "batteries are not supported".
+  const batts=multi?fleet.filter(f=>f.battery_soc_pct!=null||f.battery_power_w!=null)
+                   :(shown(m,'battery.soc')||shown(m,'battery.power')?[{single:true}]:[]);
+  for(const f of batts){
+    const soc=f.single?(m['battery.soc']||{}).value:f.battery_soc_pct;
+    const p=f.single?(m['battery.power']||{}).value:f.battery_power_w;
+    const idle=p==null||Math.round(Math.abs(p))===0;
+    const state=idle?'idle':(p>0?'charging':'discharging');
+    // Direction, not level -- the bar below answers the other question. Up and green is the
+    // battery gaining, down and red is it giving back, so every cue on this card points the
+    // same way: green and upward mean more energy available.
+    //
+    // The arrow shows the state of charge moving, NOT the direction of power flow. Those are
+    // opposites at the terminals -- current goes INTO a battery that is charging -- and the
+    // earlier version chose the flow reading. One of the two has to lose, and a reader looking
+    // at a percentage is asking which way that number is heading.
+    const dirColour=state==='charging'?'var(--ok)':state==='discharging'?'var(--bad)':'var(--dim)';
+    const arrow=state==='charging'?'\u2191':state==='discharging'?'\u2193':'';
+    const rows=f.single
+      ?MEAS.filter(([id,,g])=>g==='Battery'&&shown(m,id)).map(([id,label])=>
+        `<div class="fact"><div class="k">${esc(label)}</div><div>${esc(reading(m,id))}</div></div>`).join('')
+      :`<div class="fact"><div class="k">Power</div><div>${esc(fmt(Math.abs(p),0))} W ${state==='charging'?'in':'out'}</div></div>`;
+    h+=`<div class="card" style="margin-top:20px">
+      <div class="between"><div class="k">Battery${f.single?'':' · '+esc(f.label||f.id)}</div>
+        <div style="font-size:13px;color:${dirColour}" title="${esc(state)}">${arrow} ${esc(idle?'idle':state+' at '+fmt(Math.abs(p),0)+' W')}</div></div>
+      <div class="soc">
+        <div style="display:flex;align-items:baseline;gap:6px"><span class="pct">${esc(fmt(soc,0))}</span><span class="dim" style="font-size:16px">%</span></div>
+        <div class="track"><div class="bar2"><svg width="100%" height="8" viewBox="0 0 100 8" preserveAspectRatio="none">
+          <rect x="0" y="0" width="${Math.max(0,Math.min(100,Number(soc)||0))}" height="8" fill="${socColour(soc)}"></rect></svg></div>
+          <div class="between hint" style="margin-top:4px"><span>empty</span><span>full</span></div></div>
+      </div>
+      <div class="cols" style="margin-top:16px">${rows}</div>
+      <div class="hint" style="margin-top:12px">↑ filling, ↓ running on stored sun. The bar is the level and not the direction: red below ${SOC_LOW}%, orange below ${SOC_HALF}%.</div>
+    </div>`;
+  }
+  if(multi){
+    h+='<div class="stack" style="margin-top:20px">';
+    for(const f of fleet){
+      const answering=f.online&&f.data_valid&&!f.data_stale;
+      const ago=f.last_successful_poll_seconds_ago;
+      const when=(ago===null||ago===undefined)?'<span style="color:var(--bad)">never answered</span>'
+        :`<span class="dim">${f.data_stale?'stale — ':''}replied ${esc(ago)} s ago</span>`;
+      h+=`<div class="fleetrow${answering?'':' bad'}">
+        <div class="name">
+          <div style="display:flex;align-items:center;gap:8px"><span class="dot ${answering?'ok':'bad'}"></span><b>${esc(f.label||f.id)}</b></div>
+          ${f.label?`<div class="hint" style="margin-top:2px">${esc(f.id)}</div>`:''}
+        </div>
+        <div class="mini">${spark('d:'+f.id,150,34,{weight:1.5,stroke:answering?'var(--acc)':'var(--dim)'})}</div>
+        <div class="num"><b>${esc(f.ac_power_w==null?'—':sp(Math.round(f.ac_power_w)))}</b><span class="k" style="font-size:12px">W now</span></div>
+        <div class="num"><b>${fmt(f.energy_today_kwh,2)}</b><span class="k" style="font-size:12px">kWh today</span></div>
+        <div class="when">${when}</div>
+      </div>`;
+    }
+    h+='</div>';
+    const each=(cfg&&cfg.polling?cfg.polling.interval_seconds:10)*fleet.length;
+    h+=`<div class="hint" style="margin-top:12px">One bus, one poll interval: with ${esc(fleet.length)} inverters each is read about every ${esc(each)} s. Every number above is that inverter's own last reply, never an average.</div>`;
+    // The detail groups belong to ONE inverter -- s.measurements is the first device's -- so
+    // presenting them as the bridge's would be the lie the fleet totals exist to avoid.
+    const g=groupsFor(m,true);
+    if(g)h+=`<div class="hair"><div class="between"><div class="k">Detail · ${esc((fleet[0]&&(fleet[0].label||fleet[0].id))||'first inverter')}</div>
+      <a href="#" onclick="goTab('inv');return false">every inverter's own readings →</a></div>${g}</div>`;
+  }else{
+    const g=groupsFor(m,true);
+    if(g)h+=`<div style="margin-top:20px">${g}</div>
+      <div class="hint" style="margin-top:12px">Only what this driver declares it can read. A driver that reports no battery shows no battery, rather than a row of dashes.</div>`;
+  }
+  $('#live').innerHTML=h;
+}
+
+// ---------------- Inverters ----------------
+let invBusy=false, invNextMs=0, invIds=[];
+// Identity and capabilities are fixed by the driver at boot and never change while the firmware
+// runs, so they are cached ACROSS refreshes. Keeping them on the per-poll device object meant
+// they were re-fetched every five seconds -- three requests per inverter instead of two, on the
+// board that is also driving the bus.
+const capsCache={};
+async function loadInverters(force){
+  // Rate-limited independently of what triggered it: refresh() runs on a timer AND on every SSE
+  // state event, and this tab costs 1+3N requests on the board that is also driving the bus.
+  const now=Date.now();
+  if(invBusy||(!force&&now<invNextMs))return;
+  invBusy=true;invNextMs=now+5000;
+  try{
+    invIds=((await getJson('/api/v1/devices')).devices)||[];
+    for(const id of invIds){
+      // Sequential, not parallel: N devices is N handlers on the web task.
+      devCache[id]=await getJson('/api/v1/devices/'+encodeURIComponent(id));
+      measCache[id]=(await getJson('/api/v1/devices/'+encodeURIComponent(id)+'/measurements')).measurements||{};
+      if(capsCache[id]===undefined){
+        try{capsCache[id]=await getJson('/api/v1/devices/'+encodeURIComponent(id)+'/capabilities')}
+        catch(e){capsCache[id]=null}
+      }
+    }
+  }catch(e){/* leave what is on screen: one failed request must not wipe a page being read */}
+  finally{invBusy=false}
+  // `force` means a person just did something -- saved a device, removed one, added a row --
+  // and the result is the whole point of the repaint. Without it this is the five-second
+  // refresh arriving, which must not tear the page out from under someone using a control on
+  // it. Guarding paint() alone was not enough: this path repaints on its own (see readerIsBusy).
+  // Same split as paint()/paintTick(): `force` is somebody's action and always draws. Without
+  // it this is the refresh arriving, and it must yield to an open panel exactly as the timer
+  // does -- this path is how a raw-bus recording was still being rebuilt mid-run.
+  if(tab==='inv'&&(force||(!readerIsBusy()&&!panel)))paintInverters();
+}
+function shapeOf(caps){
+  if(!caps)return '—';
+  return `${caps.phase_count} phase, ${caps.mppt_count} MPPT, ${caps.has_battery?'battery':'no battery'}`;
+}
+function paintInverters(){
+  if(!S){return}
+  const b=S.bridge, problems=b.device_problems||[];
+  const configured=b.devices_configured??invIds.length;
+  let h=`<div class="between">
+    <div><div style="font-size:16px;font-weight:600">${neverConfigured()?'No inverter set up yet'
+      :`${esc(invIds.length)} inverter${invIds.length===1?'':'s'} polled${
+        configured!==invIds.length?` of ${esc(configured)} configured`:''}`}</div>
+      <div class="hint">All on the onboard RS485 bus, polled in turn. Up to ${esc(b.max_devices||8)}.</div></div>
+    <div class="acts" style="margin:0">
+      <button onclick="togglePanel('wiz')">${panel==='wiz'?'Close':'Find inverters'}</button>
+      <button class="alt" onclick="addExtra()">Add one by hand</button>
+    </div></div>`;
+  if(panel==='wiz')h+=`<div class="card" style="margin-top:12px" id="wizcard">${wizardHtml()}</div>`;
+
+  // The diagnosis. Discovery having named nothing, or a configured device never having replied,
+  // is where the wizard's old advice ran out at "check your wiring" -- these are the three
+  // causes in the order they actually happen, each with the test that settles it.
+  const silent=invIds.filter(id=>(devCache[id]||{}).last_successful_poll_seconds_ago==null);
+  // A bridge nobody has configured yet is silent for a reason that has nothing to do with its
+  // wiring, so it gets the invitation rather than the diagnosis. Everything below is written
+  // for someone who HAS connected an inverter and is not getting a reply from it.
+  if(neverConfigured()){
+    h+=firstRunCard(true);
+  }else if(problems.length||configured!==invIds.length||silent.length){
+    const who=silent.map(id=>esc((devCache[id]||{}).label||id)).join(', ');
+    h+=`<div class="card bad" style="margin-top:12px">
+      <b>${silent.length?who+(silent.length===1?' has':' have')+' never replied':'Not every configured inverter started'}</b>
+      ${problems.length?`<ul style="margin:8px 0 0 20px;color:var(--dim);font-size:13px">${problems.map(p=>`<li>${esc(p)}</li>`).join('')}</ul>`
+        :`<div class="hint">Started at boot, so the driver was built — it is the bus reply that is missing.${
+          invIds.length>silent.length?' The others answer on this bus, so the bridge and the line speed are fine.':''}</div>`}
+      <div class="stack" style="margin-top:16px">
+        <div style="border:1px solid var(--line);border-radius:8px;padding:12px 16px">
+          <div class="between"><b>1 · Two inverters on the same address</b>
+            <button class="alt sm" onclick="startDiscovery(true)">Sweep addresses 1–8</button></div>
+          <div class="hint">Two units left on one address answer together and destroy each other's replies. The sweep reports which address each unit actually answers at — that is the check, and it takes about a minute. Polling stops while it runs.</div>
+        </div>
+        <div style="border:1px solid var(--line);border-radius:8px;padding:12px 16px">
+          <div class="between"><b>2 · A and B swapped</b>
+            <button class="alt sm" onclick="togglePanel('cap')">${panel==='cap'?'Close':'Record the raw bus'}</button></div>
+          <div class="hint">The single most common cause, and swapping them back cannot damage anything — sometimes labelled D+ / D−. A recording with bytes but no valid checksum means the line speed is wrong instead; one with nothing at all points back at the wiring. Connect the ground too: without a shared reference the bus can stay silent however the data wires are arranged.</div>
+          ${panel==='cap'?captureHtml():''}
+        </div>
+        <div style="border:1px solid var(--line);border-radius:8px;padding:12px 16px">
+          <div class="between"><b>3 · Termination in the wrong place</b>
+            <span class="hint" style="margin:0">no test — check the jumpers</span></div>
+          <div class="hint">120 Ω belongs at the <b>two ends of the chain</b>, not on every device. A middle unit with its jumper still closed loads the bus, and the one that drops out is usually the one furthest from the bridge.</div>
+        </div>
+      </div></div>`;
+  }
+
+  // Nothing configured means nothing to list. The firmware still started its default driver --
+  // something has to be polled -- but showing that placeholder in red as "never answered"
+  // contradicts the invitation directly above it, and the reader never asked for it.
+  h+='<div class="stack" style="margin-top:16px">';
+  for(const id of (neverConfigured()?[]:invIds)){
+    const dev=devCache[id]||{}, m=measCache[id]||{}, caps=capsCache[id];
+    const ident=dev.identity||{}, drv=dev.driver||{};
+    const ago=dev.last_successful_poll_seconds_ago;
+    const live=ago==null?'<span style="color:var(--bad)">never answered</span>'
+      :dev.data_stale?`<span class="dim">stale — last reply ${esc(ago)} s ago</span>`
+                     :`<span class="dim">replied ${esc(ago)} s ago</span>`;
+    const count=Object.keys(m).length;
+    h+=`<div class="card${ago==null?' bad':''}">
+      <div class="between">
+        <div style="display:flex;align-items:center;gap:8px">
+          <span class="dot ${ago!=null&&dev.online&&dev.data_valid&&!dev.data_stale?'ok':'bad'}"></span>
+          <b>${esc(dev.label||id)}</b>
+          ${drv.support_level?`<span class="tag">${esc(drv.support_level)}</span>`:''}
+        </div>
+        <span style="font-size:13px">${live}</span>
+      </div>
+      <div class="cols" style="margin-top:16px">
+        <div class="fact"><div class="k">Driver</div><div>${esc(drv.display_name||ident.driver_id||'—')}</div></div>
+        <div class="fact"><div class="k">Model</div><div>${esc(ident.manufacturer||'—')} ${esc(ident.model||'')}</div></div>
+        <div class="fact"><div class="k">Serial</div><div>${esc(ident.serial_number||'—')}</div></div>
+        <div class="fact"><div class="k">Shape</div><div>${esc(shapeOf(caps))}</div></div>
+      </div>
+      ${!dev.label?`<div class="hint" style="margin-top:12px">Id <code>${esc(id)}</code> — this is what the API, the MQTT topics and the Modbus unit mapping use.</div>`:''}
+      <div class="acts">
+        <button class="alt sm" data-act="panel" data-val="m:${esc(id)}">${panel==='m:'+id?'Hide readings':`All ${esc(count)} reading${count===1?'':'s'}`}</button>
+        <button class="alt sm" data-act="panel" data-val="s:${esc(id)}">${panel==='s:'+id?'Close settings':'Name, driver and address'}</button>
+      </div>
+      ${panel==='m:'+id?`<div class="hair">
+        <div class="hint" style="margin:0 0 8px">Everything this driver declares it can read. A channel is listed because the inverter <i>has</i> it; an em dash means it has it but is not reporting a value right now.
+        ${count<6?' <b>A handful of readings where a dozen were expected is the wrong-register-map tell.</b>':''}</div>
+        ${groupsFor(m,false)||'<div class="dim">Nothing published yet.</div>'}
+        ${caps&&(caps.write||[]).length===0?'<div class="hint">No controls are offered for this device: its driver or profile has no setpoint it can serve here. See Access &amp; safety for the switches that gate control.</div>':''}
+      </div>`:''}
+      ${panel==='s:'+id?deviceForm(slotOf(id)):''}
+    </div>`;
+  }
+
+  // Rows that are in the configuration but did not start: added since the last restart. They
+  // have no device id, so they get no card above and nothing else on this page mentions them
+  // except the "N configured" count -- which is how a freshly added row became impossible to
+  // edit OR remove without a reboot.
+  //
+  // Sliced by position: extras start in configuration order, so anything past the ones that
+  // started is still waiting. Each carries the one thing it needs, which is a way back out.
+  if(!neverConfigured()){
+    const extras=(cfg&&cfg.additional_devices)||[];
+    // Claimed slots, straight from the bridge. Guessing this by counting started devices, and
+    // then by matching driver ids, was wrong both times -- see slotOf().
+    const claimed=new Set(invIds.map(id=>(devCache[id]||{}).config_slot)
+                                .filter(v=>typeof v==='number'));
+    for(let i=0;i<extras.length;i++){
+      if(claimed.has(i+1))continue;  // a device of its own is running for this row  // this row has a device of its own
+      const e=extras[i], addr=addressOf(e.driver_id,e.options);
+      const drv=((drivers&&drivers.drivers)||[]).find(x=>x.id===e.driver_id);
+      // The same form a running inverter gets, on the same configuration row. A pending row is
+      // where the settings are most likely to still be WRONG -- it is usually one address or one
+      // register map away from working -- and until now it was the one row that could not be
+      // corrected without a restart first.
+      h+=`<div class="card" style="border-color:var(--warn)">
+        <div class="between"><div><b>${esc(e.label||'Inverter '+(i+2))}</b>
+          <span class="tag warn">starts after a restart</span></div>
+          ${panel==='x:'+i?'':`<button class="dangerAlt sm" data-act="remove-extra" data-val="${i}">Remove</button>`}</div>
+        <div class="hint">${esc((drv&&drv.display_name)||e.driver_id||'no driver chosen')}${
+          addr?' · address '+esc(addr):''} — added to the configuration, not polled yet. Correct it
+          here before the restart if anything is off, or remove it.</div>
+        <div class="acts">
+          <button class="alt sm" data-act="panel" data-val="x:${i}">${panel==='x:'+i?'Close settings':'Name, driver and address'}</button>
+        </div>
+        ${panel==='x:'+i?deviceForm(i+1):''}
+      </div>`;
+    }
+  }
+  h+='</div>';
+
+  // Bus and polling. One card, because the interval and the line are the same subject: both
+  // decide what happens on the wire, and both need a restart.
+  const c=cfg||{};
+  h+=`<div class="card" style="margin-top:12px">
+    <div class="between"><div><b>Bus &amp; polling</b> <span class="tag warn">changes here need a restart</span></div>
+      <button class="alt sm" onclick="togglePanel('bus')">${panel==='bus'?'Close':'Change'}</button></div>
+    <div class="hint">${c.serial?`${esc(c.serial.baud_rate)} ${esc(c.serial.data_bits)}${esc(String(c.serial.parity||'n')[0].toUpperCase())}${esc(c.serial.stop_bits)}, ${c.serial.override?'<b>overridden here</b>':'set by the driver'}`:'—'} · polling every ${esc((c.polling||{}).interval_seconds??10)} s. Only override the line when discovery found a device at a profile the driver does not lead with — otherwise the driver decides, and that is right for almost every install.</div>
+    ${panel==='bus'?busForm(c):''}
+  </div>`;
+  $('#inv').innerHTML=h;
+  // The gate ran on change only, so a form just opened with an unset must-pick option offered an
+  // enabled Save. addressProblem() still refused it, but the button said otherwise first.
+  gateForms();
+  if(panel==='bus')wireBusForm();
+  if(panel==='wiz'&&wizStep===4)wizLoadDrivers();
+}
+
+// What the open device panel currently SHOWS, as opposed to what is stored. Without this,
+// changing the driver repainted the tab from the stored identity: the select snapped back and
+// the new driver's options never appeared -- so a driver could not be changed here at all.
+let devDraft=null;
+
+/// What is STORED for a configuration row: slot 0 is `driver`, 1..N are additional_devices[0..].
+///
+/// One lookup for both kinds of card, and that is what makes a row that has not started
+/// editable at all -- it has a slot even though it has no device id, no identity and no entry
+/// in devCache. Everything the form needs comes from the configuration, which is also the only
+/// thing Save writes.
+function storedRow(slot){
+  const d=slot===0?((cfg&&cfg.driver)||{}):((((cfg&&cfg.additional_devices)||[])[slot-1])||{});
+  return {drv:(slot===0?d.id:d.driver_id)||'',label:d.label||'',options:d.options||{}};
+}
+/// The form for one configuration row, started or not.
+///
+/// It reads the CONFIGURATION, not the running device. Reading the running device was both the
+/// reason a pending row could not be edited and a quiet revert: after changing a driver and
+/// saving, `identity.driver_id` still named the old one until the restart, so reopening the
+/// card to fix the label and pressing Save wrote the old driver back over the pending change.
+function deviceForm(slot){
+  const primary=slot===0;
+  const st=storedRow(slot);
+  const storedDrvId=st.drv;
+  if(!devDraft||devDraft.slot!==slot)devDraft={slot,drv:storedDrvId,label:st.label};
+  const drvId=devDraft.drv;
+  const list=(drivers&&drivers.drivers)||[];
+  // Stored option values apply only while the selection IS the configured driver. Otherwise the
+  // declared defaults do -- rendering one driver's options under another driver's id is how an
+  // option once got saved into the wrong driver's config.
+  const stored=drvId===storedDrvId?st.options:{};
+  const drv=list.find(x=>x.id===drvId);
+  let h=`<div class="hair" data-form="dev:${esc(slot)}">
+    <span class="tag warn">changes here need a restart</span>
+    <label for="dv_label">Name</label>
+    <input id="dv_label" value="${esc(devDraft.label)}" placeholder="Schuur" autocomplete="off"
+      oninput="devDraft.label=this.value">
+    <div class="hint">Shown here and in Home Assistant instead of the id. Renaming never changes the id, so history is kept.</div>
+    <label for="dv_drv">Driver</label>
+    <select id="dv_drv" onchange="devDraft.drv=this.value;paintInverters()">${list.map(x=>
+      `<option value="${esc(x.id)}" ${x.id===drvId?'selected':''}>${esc(x.display_name)} (${esc(x.support_level)})${
+        primary||canShare(x.id)?'':' — one inverter per bridge'}</option>`).join('')}</select>
+    ${drvId!==storedDrvId?'<div class="hint" style="color:var(--warn)">A different driver from the one running. Its options below start at this driver\u2019s own defaults, not the stored ones.</div>':''}`;
+  h+=optionFields(drv,stored,'dv_o_');
+  h+=`<div class="acts">
+      <button data-act="save-device" data-val="${slot}">Save</button>
+      <button class="alt" onclick="togglePanel(null)">Cancel</button>
+      <span style="flex:1"></span>
+      ${primary?'':`<button class="dangerAlt" data-act="remove-extra" data-val="${slot-1}">Remove this inverter</button>`}
+    </div>
+    <div class="hint">${primary?'This is the first inverter, which every build has. Point it at a different driver rather than removing it.'
+      :'Removing it does not remove what it already published: the old entities stay in Home Assistant, available, showing their last value.'}</div>
+    <div id="dv_msg" class="msg hide"></div></div>`;
+  return h;
+}
+/// A driver's declared options, at their stored-or-declared values. Rendered from the driver's
+/// own declaration, so a new driver's options appear with no frontend change.
+function optionFields(drv,stored,prefix){
+  const opts=(drv&&drv.options)||[];
+  return opts.map(o=>{
+    const cur=(stored||{})[o.key]??o.default_value??'';
+    const hint=o.description?`<div class="hint">${esc(o.description)}</div>`:'';
+    if(o.allowed_values&&o.allowed_values.length){
+      // An empty entry among the allowed values is the driver saying "unset means my default".
+      // For a register map that silently means the DEFAULT map, so it is labelled and left
+      // unselected until someone picks: probing identifies the protocol, never the model, and
+      // the wrong map produces believable numbers.
+      const hasBlank=o.allowed_values.includes('');
+      const known=o.allowed_values.includes(cur);
+      const needs=hasBlank&&cur==='';
+      return `<label for="${prefix}${esc(o.key)}">${esc(o.display_name)}</label>
+        <select id="${prefix}${esc(o.key)}" data-opt="${esc(o.key)}" ${hasBlank?'data-mustpick="1"':''} onchange="gateForms()">
+        ${(known?'':`<option value="${esc(cur)}" selected>${esc(cur)} — not recognised</option>`)}
+        ${o.allowed_values.map((v,i)=>`<option value="${esc(v)}" ${v===cur&&!needs?'selected':''}>${v===''?'— choose —':esc((o.allowed_labels&&o.allowed_labels[i])||v)}</option>`).join('')}
+        </select>${hint}`;
+    }
+    const num=o.min_value!==undefined?` type="number" min="${esc(o.min_value)}" max="${esc(o.max_value)}"`:'';
+    return `<label for="${prefix}${esc(o.key)}">${esc(o.display_name)}</label>
+      <input id="${prefix}${esc(o.key)}"${num} data-opt="${esc(o.key)}" value="${esc(cur)}" autocomplete="off">${hint}`;
+  }).join('');
+}
+/// Blocks a Save while any option the driver marked ambiguous-when-empty is still empty.
+function gateForms(){
+  document.querySelectorAll('[data-form]').forEach(f=>{
+    const missing=[...f.querySelectorAll('[data-mustpick]')].some(e=>e.value==='');
+    f.querySelectorAll('button').forEach(b=>{if(b.textContent==='Save')b.disabled=missing});
+  });
+}
+// Which /devices entry is the one configured under `driver`, as opposed to additional_devices.
+// Order is the boot order, and the primary is always first.
+function isPrimary(id){return invIds[0]===id}
+/// The configuration row a running device came from: 0 is the primary driver, 1..N are
+/// additional_devices[0..N-1], and -1 when it cannot be placed.
+///
+/// The firmware plans the rows, starts them, and refuses some -- a driver that cannot share a
+/// bus, or a row resolving to an id another row already took, which skips the LATER one. So the
+/// running devices are not the configured rows minus a suffix, and every attempt to re-derive
+/// the mapping in here got it wrong: first by counting, then by matching driver ids. Both put a
+/// Remove button on a working inverter.
+///
+/// config_slot is that mapping, handed over by the only code that knows it. The fallback covers
+/// a bridge still on firmware from before that field existed, where only the first device can be
+/// placed with any confidence at all.
+function slotOf(id){
+  const v=(devCache[id]||{}).config_slot;
+  if(typeof v==='number'&&v>=0)return v;
+  return isPrimary(id)?0:-1;
+}
+function readOpts(prefix){
+  const out={};
+  document.querySelectorAll('[id^="'+prefix+'"][data-opt]').forEach(e=>out[e.dataset.opt]=e.value);
+  return out;
+}
+
+// ---------------- Integrations ----------------
+function paintInt(){
+  const c=cfg;
+  if(!c){$('#int').innerHTML='<div class="dim">Reading the configuration…</div>';return}
+  const b=(S&&S.bridge)||{}, fleet=(S&&S.devices)||[];
+  const units=fleet.length?fleet:[{id:'—',label:''}];
+  let h=`<div class="stack">
+  <div class="card">
+    <div class="between"><div style="display:flex;align-items:center;gap:8px">
+      <span class="dot ${b.mqtt_connected?'ok':(c.mqtt.enabled?'bad':'off')}"></span><b>MQTT &amp; Home Assistant</b></div>
+      <span class="hint" style="margin:0">${c.mqtt.enabled?(b.mqtt_connected?'connected':'enabled, not connected'):'off'}${
+        c.mqtt.discovery_enabled?' · discovery on':''}</span></div>
+    <div class="hint">Each inverter appears in Home Assistant as its own device, named by the name you gave it here.</div>
+    <div class="cols" style="margin-top:16px">
+      <div class="fact"><div class="k">Broker</div><div>${esc(c.mqtt.host||'—')}:${esc(c.mqtt.port)}</div></div>
+      <div class="fact"><div class="k">Base topic</div><div><code>${esc(c.mqtt.base_topic)}</code></div></div>
+      <div class="fact"><div class="k">Publishes refused</div><div>${esc(diag&&diag.mqtt_publish_failure_total!=null?diag.mqtt_publish_failure_total:'—')}</div></div>
+    </div>
+    <div class="acts"><button class="alt sm" onclick="togglePanel('mqtt')">${panel==='mqtt'?'Close':'Change MQTT settings'}</button></div>
+    ${panel==='mqtt'?mqttForm(c):''}
+  </div>
+  <div class="card">
+    <div class="between"><div style="display:flex;align-items:center;gap:8px">
+      <span class="dot ${b.modbus_listening?'ok':(c.modbus.enabled?'bad':'off')}"></span><b>Modbus TCP</b></div>
+      <span class="hint" style="margin:0">${c.modbus.enabled?`listening on :${esc(c.modbus.port)} · ${esc(b.modbus_clients??0)} of ${esc(c.modbus.max_clients)} clients`:'off'}</span></div>
+    <div class="hint">One unit id per inverter, consecutively from ${esc(c.modbus.unit_id)} — the register map is the same at each. Writing is permanently disabled: no driver in this build can write to an inverter.</div>
+    <table><tr><th style="width:96px">Unit id</th><th>Inverter</th></tr>
+      ${units.map((f,i)=>`<tr><td>${esc(Number(c.modbus.unit_id)+i)}</td><td>${esc(f.label||f.id)}</td></tr>`).join('')}
+    </table>
+    <div class="acts"><button class="alt sm" onclick="togglePanel('modbus')">${panel==='modbus'?'Close':'Change Modbus settings'}</button></div>
+    ${panel==='modbus'?modbusForm(c):''}
+  </div>
+  <div class="card">
+    <b>Always on, nothing to configure</b>
+    <div class="hint">On this bridge's address, same port as this page. Reads need no password — the threat model is a trusted LAN. Everything that <i>changes</i> something does.</div>
+    <table>
+      <tr><td class="dim">Prometheus</td><td><code>/metrics</code> <span class="dim">— one <code>device=</code> label per inverter</span></td></tr>
+      <tr><td class="dim">REST</td><td><code>/api/v1/status</code>, <code>/devices</code>, <code>/diagnostics</code>, <code>/config</code></td></tr>
+      <tr><td class="dim">Live updates</td><td><code>/api/v1/events</code> <span class="dim">(SSE)</span></td></tr>
+    </table>
+  </div></div>`;
+  $('#int').innerHTML=h;
+}
+function mqttForm(c){
+  return `<div class="hair" data-form="mqtt">
+    <span class="tag warn">changes here need a restart</span>
+    <label class="check"><input id="mq_en" type="checkbox" ${c.mqtt.enabled?'checked':''}> Publish over MQTT</label>
+    <label class="check"><input id="mq_disc" type="checkbox" ${c.mqtt.discovery_enabled?'checked':''}> Home Assistant discovery — entities appear on their own</label>
+    <label for="mq_host">Broker host</label><input id="mq_host" value="${esc(c.mqtt.host)}" autocomplete="off">
+    <label for="mq_port">Port</label><input id="mq_port" class="sh" type="number" value="${esc(c.mqtt.port)}">
+    ${credField('mq_user','Username',c.mqtt.username_set)}
+    ${pwField('mq_pw','Password',c.mqtt.password_set)}
+    <div class="hint">Neither is ever sent back to this page. Blank means keep.</div>
+    <label for="mq_topic">Base topic</label><input id="mq_topic" value="${esc(c.mqtt.base_topic)}" autocomplete="off">
+    <div class="hint">Topics become <code>${esc(c.mqtt.base_topic)}/&lt;inverter id&gt;/&lt;measurement&gt;</code>. Changing it leaves the old topics behind in the broker.</div>
+    <div class="acts"><button onclick="saveMqtt()">Save</button><button class="alt" onclick="togglePanel(null)">Cancel</button></div>
+    <div id="mq_msg" class="msg hide"></div></div>`;
+}
+function modbusForm(c){
+  return `<div class="hair" data-form="modbus">
+    <span class="tag warn">changes here need a restart</span>
+    <label class="check"><input id="mb_en" type="checkbox" ${c.modbus.enabled?'checked':''}> Serve Modbus TCP</label>
+    <label for="mb_port">Port</label><input id="mb_port" class="sh" type="number" value="${esc(c.modbus.port)}">
+    <label for="mb_unit">First unit id</label><input id="mb_unit" class="sh" type="number" min="1" max="247" value="${esc(c.modbus.unit_id)}">
+    <div class="hint">Each further inverter takes the next id up.</div>
+    <label for="mb_max">Max clients at once</label><input id="mb_max" class="sh" type="number" min="1" max="8" value="${esc(c.modbus.max_clients)}">
+    <label for="mb_idle">Idle timeout (seconds)</label><input id="mb_idle" class="sh" type="number" min="0" value="${esc(c.modbus.idle_timeout_seconds)}">
+    <div class="hint">Eight at once is this firmware's ceiling. Past the limit a client still connects but is never answered, so raise it if Home Assistant, a scraper and a poller share this bridge. The idle timeout drops a silent client to free its slot; 0 never drops one.</div>
+    <div class="acts"><button onclick="saveModbus()">Save</button><button class="alt" onclick="togglePanel(null)">Cancel</button></div>
+    <div id="mb_msg" class="msg hide"></div></div>`;
+}
+// readonly-until-focus on every credential field: browsers autofill saved passwords at render
+// time whatever autocomplete says, and an autofilled field is indistinguishable from a typed
+// one at save -- so changing a log level would silently overwrite a stored password.
+function pwField(id,label,isSet){
+  return `<label for="${id}">${label}</label>
+    <input id="${id}" type="password" placeholder="${isSet?'(unchanged)':'(not set)'}" autocomplete="new-password" readonly onfocus="this.removeAttribute('readonly')">`;
+}
+function credField(id,label,isSet){
+  return `<label for="${id}">${label}</label>
+    <input id="${id}" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"
+      placeholder="${isSet?'(unchanged)':'(not set)'}" readonly onfocus="this.removeAttribute('readonly')">`;
+}
+
+// ---------------- Health ----------------
+let diag=null;
+// One request in flight at a time: the first load fires it un-awaited, and the Health tab awaits
+// it when stale -- landing on Health first used to send both.
+let diagP=null;
+function loadDiag(){
+  return diagP||(diagP=getJson('/api/v1/diagnostics')
+    .then(d=>{diag=d;diagAt=Date.now()},()=>{}).finally(()=>{diagP=null}));
+}
+// Health used to refetch /diagnostics on every refresh -- once a second, doubling the requests to
+// a board that is slow to answer anything over one segment. The bus counters move only with a poll,
+// and /status already carries the poll totals: so refetch when they differ from the ones in the
+// diagnostics we hold. Uptime, free memory and signal come fresh from /status (liveDiag below);
+// the 30 s floor covers the rest (reconnect and request counters) and a bridge with nothing to
+// poll.
+let diagAt=0;
+const pollsOf=o=>o?(o.poll_success_total||0)+(o.poll_failure_total||0):-1;
+const diagStale=()=>!diag||pollsOf(S)!==pollsOf(diag)||Date.now()-diagAt>30000;
+// What Health draws: the held diagnostics, overlaid with the fields /status carries fresh every
+// second. Without this, uptime, free memory and signal would step every 30 s now that
+// /diagnostics is not refetched on every refresh. The overlay keeps the low-water mark honest:
+// a fresher "free now" below the held minimum IS the new minimum.
+function liveDiag(){
+  const d={...(diag||{})}, b=(S&&S.bridge)||{};
+  for(const k of ['uptime_seconds','free_heap_bytes','wifi_rssi_dbm'])if(b[k]!=null)d[k]=b[k];
+  if(S&&S.poll_success_total!=null){d.poll_success_total=S.poll_success_total;d.poll_failure_total=S.poll_failure_total}
+  if(d.free_heap_bytes!=null&&d.minimum_free_heap_bytes!=null)
+    d.minimum_free_heap_bytes=Math.min(d.minimum_free_heap_bytes,d.free_heap_bytes);
+  return d;
+}
+// The names a person would ask for. The raw field stays on /api/v1/diagnostics untouched for
+// anything scraping it -- this map is presentation, not a second source of truth.
+const DIAGGROUPS=[
+  ['The bus',[['poll_success_total','Polls that succeeded'],['poll_failure_total','Polls that failed'],
+    ['consecutive_poll_failures','Failed in a row right now'],['checksum_error_total','Bad checksums'],
+    ['rs485_timeout_total','Timeouts waiting for a reply'],['invalid_frame_total','Frames that made no sense']]],
+  ['The network',[['wifi_rssi_dbm','WiFi signal','dBm'],['wifi_power_save','WiFi power save','ps'],['wifi_reconnect_total','WiFi reconnects'],
+    ['mqtt_reconnect_total','MQTT reconnects'],['mqtt_publish_failure_total','MQTT publishes refused'],
+    ['modbus_client_connections_total','Modbus clients since boot'],['rest_requests_total','API requests']]],
+  ['Memory',[['free_heap_bytes','Free now','kB'],['minimum_free_heap_bytes','Lowest it has ever been','kB'],
+    ['max_alloc_heap_bytes','Largest single block','kB'],['psram_free_bytes','PSRAM free','kB'],
+    ['rs485_stack_free_bytes','RS485 task stack spare','kB'],['loop_stack_free_bytes','Main task stack spare','kB']]],
+  ['This boot',[['uptime_seconds','Running for','up'],['reset_reason','Why it started','why'],
+    ['ota_image_state','Firmware image'],['coredump_present','Crash dump stored'],
+    ['board','Board'],['last_error','Last error']]],
+];
+function paintHealth(){
+  const d=diag||{};
+  // The four counters move on every poll. They are written by liveFields() into their own
+  // nodes, so the tab around them -- the log and its scroll position, the level dropdown, the
+  // pause box -- is never rebuilt to move a number.
+  let h=`<div class="tiles">
+    <div class="card"><div class="k">Polls succeeded</div><div class="v" id="h_polls"></div></div>
+    <div class="card"><div class="k">Bus errors</div><div class="v" id="h_bus"></div></div>
+    <div class="card"><div class="k">Memory free</div><div class="v" id="h_mem"></div></div>
+    <div class="card"><div class="k">Last restart</div><div class="v" id="h_up"></div></div>
+  </div>`;
+  if(d.coredump_present){
+    h+=`<div class="card bad" style="margin-top:12px"><b>A crash dump is stored</b>
+      <div class="hint">Task <code>${esc(d.coredump_task||'—')}</code> at <code>${esc(d.coredump_pc||'—')}</code>${
+        d.coredump_cause_name?' — '+esc(d.coredump_cause_name):''}. The backtrace is on
+        <code>/api/v1/diagnostics</code>; attach it to an issue.</div></div>`;
+  }
+  h+=`<div class="card" style="margin-top:12px">
+    <div class="between"><b>Log</b>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <span class="hint" style="margin:0">show</span>
+        ${[['all','everything'],['warn','warnings & errors'],['bus','RS485 only']].map(([k,n])=>
+          `<button class="pill${logFilter===k?'':' off'}" data-act="log-filter" data-val="${k}">${esc(n)}</button>`).join('')}
+        <span style="width:1px;height:18px;background:var(--line)"></span>
+        <span class="hint" style="margin:0">level</span>
+        <select class="tiny" onchange="setLogLevel(this.value)">${['error','warn','info','debug','trace'].map(l=>
+          `<option ${cfg&&cfg.logging.level===l?'selected':''}>${l}</option>`).join('')}</select>
+        <label class="check" style="margin:0;font-size:12px;color:var(--dim)"><input type="checkbox" ${logPaused?'checked':''} onchange="logPaused=this.checked"> pause</label>
+        <button class="alt pill" onclick="copyForIssue(this)">Copy for an issue</button>
+      </div></div>
+    <div class="hint">Level is here, next to the log, instead of on a settings page — it is the one setting you change while reading this. Filtering happens in this browser, so it costs the bridge nothing.</div>
+    <div id="loginfo" class="hint"></div>
+    <div id="logbox"></div>
+  </div>
+  <div class="card" style="margin-top:12px">
+    <div class="between"><b>Counters</b><button class="alt pill" onclick="copyCounters(this)">Copy as text</button></div>
+    <div class="hint">Named the way a person would ask for them; the raw field name is still on <code>/api/v1/diagnostics</code>, unchanged.</div>
+    <div class="groups" id="h_counters" style="margin-top:16px"></div>
+  </div>
+  ${driverCaptureHtml()}
+  ${regReadHtml()}`;
+  $('#health').innerHTML=h;
+  if(regRead)renderRegRead(regRead);
+  // Rendered again after the card exists, so a repaint of this tab does not throw away a
+  // recording somebody is still reading. The other capture loses its table on a repaint; this
+  // one keeps the last report in a variable precisely so it does not have to.
+  if(driverCapture)renderDriverCapture(driverCapture);
+  renderLogs();
+}
+let logLines=[], logMeta='', logStop=false;
+async function loadLogs(force){
+  // Never prompts by itself. The log is admin-gated, and opening a tab must not raise a password
+  // dialog nobody asked for -- especially not on a timer, which is how the old page could make
+  // the prompt reappear every five seconds. Signing in is a deliberate click.
+  if(!sessionStorage.getItem('hg_auth')&&!force){
+    const box=$('#logbox');
+    if(box)box.innerHTML='<span class="dim">The log is admin-gated: raw lines carry protocol traffic and internal state. '+
+      '<a href="#" onclick="loadLogs(true);return false">Sign in to read it</a></span>';
+    return;
+  }
+  if(logStop||(logPaused&&!force))return;
+  const r=await authFetch('/api/v1/logs?limit=64');
+  // A 401 latches as well as a cancel: this runs on a timer, and without the latch the dialog
+  // reappears every few seconds and cannot be escaped except by leaving the tab.
+  if(r.cancelled||r.status===401){
+    logStop=true;
+    $('#logbox').innerHTML='<span class="dim">'+
+      (r.cancelled?'Admin sign-in required.':'Admin sign-in was not accepted — check the username as well as the password.')+
+      ' <a href="#" onclick="logStop=false;loadLogs(true);return false">Try again</a></span>';
+    return;
+  }
+  if(!r.ok){$('#loginfo').textContent=httpWhy(r);return}
+  const d=await r.json();
+  logLines=d.lines||[];
+  logMeta=`level ${d.level} — ${d.total} lines since boot, showing last ${d.returned}`;
+  renderLogs();
+}
+/// The Counters card's contents. Its own function because liveFields() rewrites it on every
+/// poll: twenty-two readings, and "Failed in a row right now" is the one on this page whose
+/// entire purpose is to be watched live while somebody wiggles a wire. Rebuilding the whole tab
+/// to move them would take the log -- and the reader's place in it -- with it.
+function countersHtml(){
+  const d=liveDiag();
+  return DIAGGROUPS.map(([title,rows])=>
+    `<div><div class="k" style="margin-bottom:6px">${esc(title)}</div>${rows.map(([key,label,unit])=>{
+      let v=d[key];
+      if(v===undefined)return '';
+      if(v===null)v='—';
+      else if(unit==='kB')v=kb(v);
+      else if(unit==='up')v=up(v);
+      else if(unit==='why')v=why(v,d);
+      else if(unit==='ps')v=v==='none'?'off':'on ('+String(v).replace('_',' ')+')';
+      else if(unit)v=v+' '+unit;
+      else if(typeof v==='boolean')v=v?'yes':'no';
+      else if(typeof v==='number')v=sp(v);
+      else if(v==='')v='none since boot';
+      return `<div class="row rule"><span style="color:var(--mid)">${esc(label)}</span><span>${esc(v)}</span></div>`;
+    }).join('')}</div>`).join('');
+}
+function renderLogs(){
+  const box=$('#logbox');if(!box)return;
+  $('#loginfo').textContent=logMeta;
+  const keep=l=>logFilter==='all'?true:logFilter==='warn'?(l.includes('[W]')||l.includes('[E]'))
+    :/rs485|modbus|poll|crc|checksum|timeout/i.test(l);
+  const atBottom=box.scrollHeight-box.scrollTop-box.clientHeight<40;
+  const lines=logLines.filter(keep);
+  box.innerHTML=lines.map(l=>{
+    const cls=l.includes('[E]')?'le':l.includes('[W]')?'lw':'';
+    return cls?`<span class="${cls}">${esc(l)}</span>`:esc(l);
+  }).join('\n')||'<span class="dim">Nothing matches this filter.</span>';
+  if(atBottom)box.scrollTop=box.scrollHeight;
+}
+async function setLogLevel(level){
+  const r=await patch({logging:{level}});
+  if(r.ok){if(cfg)cfg.logging.level=level;loadLogs(true)}
+}
+// Confirms in the button itself. Silent success is indistinguishable from a broken button.
+//
+// navigator.clipboard does not exist outside a secure context, and the only non-HTTPS origin
+// browsers count as one is localhost -- never a LAN address. Every bridge is reached by IP over
+// plain HTTP, so this used to report failure on every device while working on a developer's
+// desk, which is exactly why it shipped. The selection fallback is the path that actually runs.
+//
+// There is no isSecureContext test here: the API is [SecureContext], so the property existing
+// IS the secure-context test. Measured on Chrome and on Firefox at http://<lan-ip>/, where both
+// report `typeof navigator.clipboard === 'undefined'`.
+function copyText(text,btn){
+  const done=ok=>{
+    if(!btn)return;
+    // The idle label is captured ONCE, in a data attribute. Read from textContent on every
+    // call, a second click inside the two seconds captures 'Copied' as the label to restore,
+    // and the button keeps it for good.
+    if(!btn.dataset.idle)btn.dataset.idle=btn.textContent;
+    btn.textContent=ok?'Copied':'Could not copy — select it by hand';
+    announce(btn.textContent,!ok);
+    setTimeout(()=>{btn.textContent=btn.dataset.idle},2000);
+  };
+  if(navigator.clipboard){
+    // The try is for something that assigned the property anyway -- a polyfill, an extension,
+    // a webview shim. Such a thing can throw, or return a value with no .then, and BOTH throw
+    // synchronously right here. Either one would otherwise escape the click handler and leave
+    // the button saying nothing at all, which is the one outcome this function exists to
+    // prevent. An async rejection is handled below, as a real refusal is.
+    try{
+      navigator.clipboard.writeText(text).then(()=>done(true),()=>done(copyBySelection(text)));
+      return;
+    }catch(e){ /* fall through to the selection copy */ }
+  }
+  done(copyBySelection(text));
+}
+// execCommand('copy') is deprecated and is still the only thing that works here. It copies the
+// document's selection, so the text has to exist in the DOM and be selected: hence the
+// off-screen textarea. readonly keeps a mobile keyboard from appearing, and setSelectionRange
+// is what iOS Safari honours when select() alone does nothing.
+function copyBySelection(text){
+  // Everything inside the try, and the cleanup in a finally. Selecting text moves the focus and
+  // puts a node in the document: a throw anywhere in here would otherwise leave an invisible
+  // readonly textarea in the tab order on every click, and leave the caret in it.
+  let ta=null;
+  const had=document.activeElement;
+  try{
+    ta=document.createElement('textarea');
+    ta.value=text;
+    ta.setAttribute('readonly','');
+    ta.style.position='fixed';
+    ta.style.top='-1000px';
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0,text.length);
+    return document.execCommand('copy');
+  }catch(e){
+    return false;
+  }finally{
+    if(ta)ta.remove();
+    if(had)had.focus();
+  }
+}
+function copyForIssue(btn){
+  const b=(S&&S.bridge)||{};
+  copyText(`Heliograph ${b.firmware_version} on ${b.board_id||'?'}\n`+
+    `${(S&&S.devices||[]).map(f=>`${f.id}: online=${f.online} valid=${f.data_valid} stale=${f.data_stale} last=${f.last_successful_poll_seconds_ago}`).join('\n')}\n\n`+
+    logLines.join('\n'),btn);
+}
+function copyCounters(btn){
+  copyText(Object.entries(diag||{}).map(([k,v])=>k+': '+v).join('\n'),btn);
+}
+
+// ---------------- Bridge ----------------
+function paintBridge(){
+  const c=cfg;
+  if(!c){$('#bridge').innerHTML='<div class="dim">Reading the configuration…</div>';return}
+  const b=(S&&S.bridge)||{};
+  let h='';
+  if(pending.length){
+    h+=`<div class="card warn">
+      <b>${esc(pending.length)} saved change${pending.length===1?'':'s'} waiting for a restart</b>
+      <div class="hint">${esc(pending.join(', '))}. The bridge keeps running on the old values until you restart — nothing is lost by waiting.</div>
+      <div class="acts"><button style="background:var(--warn);color:var(--bg)" onclick="reboot('#br_msg')">Restart now</button></div>
+      <div id="br_msg" class="msg hide"></div></div>`;
+  }
+  h+=`<div class="stack" style="margin-top:${pending.length?'12px':'0'}">
+  <div class="card">
+    <div class="between"><b>Network</b>
+      <button class="alt sm" onclick="togglePanel('net')">${panel==='net'?'Close':'Change'}</button></div>
+    <div class="cols" style="margin-top:12px">
+      <div class="fact"><div class="k">WiFi</div><div>${esc(c.wifi.ssid||'—')}<span id="bridge_wifi"></span></div></div>
+      <div class="fact"><div class="k">Address</div><div>${c.wifi.ip?esc(c.wifi.ip)+' (static)':'automatic (DHCP)'}</div></div>
+      <div class="fact"><div class="k">Clock</div><div id="bridge_clock"></div></div>
+    </div>
+    ${panel==='net'?netForm(c):''}
+  </div>
+  <div class="card">
+    <div class="between"><b>Access &amp; safety</b>
+      <button class="alt sm" onclick="togglePanel('access')">${panel==='access'?'Close':'Change'}</button></div>
+    <div class="note ${c.security.read_only_mode!==false?'ok':''}" style="${c.security.read_only_mode===false?'border-color:var(--warn)':''}">
+      <span class="dot ${c.security.read_only_mode!==false?'ok':'warn'}"></span>
+      <span>${c.security.read_only_mode!==false
+        ?'<b>Monitoring only.</b> Control is not allowed: every inverter command is refused and no relay moves. This is the default; turn on <i>Allow control</i> only when you mean to steer an inverter or use DRM curtailment.'
+        :`<b>Control is allowed.</b> Each control path still has its own switch: relays ${(c.relays||{}).enabled?'enabled':'off'}, inverter writes ${(c.control||{}).inverter_writes_enabled?'enabled':'off'}.`}</span>
+    </div>
+    ${(b.relays||[]).length?`<div class="hint">This board has ${esc(b.relays.length)} relay${b.relays.length===1?'':'s'}. ${
+      (c.relays||{}).enabled?'Relays are enabled.':'Relays are switched off.'}${
+      (c.relays||{}).enabled&&c.security.read_only_mode!==false?' <b style="color:var(--warn)">Both gates must be open before a contact can move — no relay will move until control is allowed.</b>':''}</div>`
+      :'<div class="hint">This board has no relays.</div>'}
+    ${panel==='access'?accessForm(c,b):''}
+  </div>
+  <div class="card">
+    <b>Backup</b>
+    <div class="hint">One file with every setting. Keep it somewhere other than this bridge — it turns a dead board into a twenty-minute job. A restore shows exactly what would change before anything happens, and the configuration from just before it is kept, so a wrong file is undoable.</div>
+    <label class="check"><input id="bk_sec" type="checkbox"> Include passwords (WiFi, MQTT, admin)</label>
+    <div class="hint"><b>Off by default, and think before turning it on.</b> With it on the file holds those passwords in plain text, and it will sit in your downloads folder, sync to whatever cloud drive is watching it, and be the obvious thing to attach to a bug report. Without them a restore onto <i>this</i> bridge still works — an absent password means keep the one it already has. Even so the file names your WiFi network, the broker and both usernames: treat it as private either way.</div>
+    <div class="acts">
+      <button class="alt sm" onclick="downloadBackup()">Download backup</button>
+      <button class="alt sm" onclick="togglePanel('restore')">${panel==='restore'?'Close':'Restore from a file'}</button>
+      <button class="alt sm" style="color:var(--dim)" onclick="undoRestore()">Undo the last restore</button>
+    </div>
+    <div id="bk_msg" class="msg hide"></div>
+    ${panel==='restore'?`<div class="hair">
+      <label for="rs_file">Backup file (.json)</label>
+      <input id="rs_file" type="file" accept=".json,application/json">
+      <div class="acts"><button onclick="previewRestore()">Show what would change</button></div>
+      <div id="rs_msg" class="msg hide"></div><div id="rs_pv"></div></div>`:''}
+  </div>
+  <div class="card" id="updcard">
+    <b>Firmware</b>
+    <div id="updbox"><div class="hint">Checking…</div></div>
+    <label class="check"><input id="upd_en" type="checkbox" ${(c.updates?c.updates.check_enabled!==false:true)?'checked':''} onchange="saveUpdateCheck(this.checked)"> Check for new releases automatically</label>
+    <div id="upd_toggle_msg" class="hint"></div>
+    <div class="hint">The check runs in <b>this browser</b>: it fetches one small file from the project's GitHub Pages site and compares it with the version this bridge reports. The bridge never opens a connection to the internet for it.</div>
+    <div class="acts">
+      <button class="alt sm" onclick="manualCheck()">Check now</button>
+      <button class="alt sm" onclick="togglePanel('ota')">${panel==='ota'?'Close':'Install a .bin by hand'}</button>
+      <button class="alt sm" onclick="reboot('#fw_msg')">Restart bridge</button>
+    </div>
+    <div id="fw_msg" class="msg hide"></div>
+    ${panel==='ota'?`<div class="hair">
+      <label for="ota_file">Firmware image (.bin)</label>
+      <input id="ota_file" type="file" accept=".bin">
+      <div class="acts"><button id="ota_btn" onclick="otaUpload()">Upload and install</button></div>
+      <div id="ota_prog" class="prog" role="progressbar" aria-label="Firmware upload" aria-valuemin="0" aria-valuemax="100"><div></div></div>
+      <div id="ota_msg" class="msg hide"></div>
+      <div class="hint">The image is verified before the boot partition switches; a rejected upload leaves the running firmware untouched.</div></div>`:''}
+  </div>
+  <div class="card bad">
+    <b>Factory reset</b>
+    <div class="hint">Erases everything, including WiFi and passwords, and restarts into the setup portal. Download a backup first — with passwords, since a reset board has none to keep. The board's physical RESET button only reboots; holding <b>BOOT</b> for five seconds does what this does, and is the way back when you cannot reach this page.</div>
+    <div class="acts"><button class="danger sm" onclick="factoryReset()">Erase and restart</button></div>
+  </div></div>`;
+  $('#bridge').innerHTML=h;
+  liveFields();  // the card was just rebuilt; put the moving readouts back straight away
+  if(panel==='net')wireNetForm();
+  updRender();
+}
+function netForm(c){
+  const isStatic=!!c.wifi.ip;
+  return `<div class="hair" data-form="net">
+    <span class="tag warn">changes here need a restart</span>
+    <label for="nw_ssid">WiFi network</label>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;max-width:420px">
+      <input id="nw_ssid" value="${esc(c.wifi.ssid||'')}" autocomplete="off" style="flex:1 1 220px">
+      <button class="alt sm" id="nw_scanbtn" onclick="scanNetworks()">Scan</button>
+    </div>
+    <span id="nw_scanmsg" class="hint"></span>
+    <select id="nw_pick" class="hide" onchange="if(this.value)document.querySelector('#nw_ssid').value=this.value"></select>
+    ${pwField('nw_pw','WiFi password',c.wifi.password_set)}
+    <div class="hint">Leave blank to keep. The stored value is never sent to this page.</div>
+    <label for="nw_host">Hostname</label>
+    <input id="nw_host" value="${esc(c.wifi.hostname||'')}" autocomplete="off">
+    <div class="hint">This bridge is <code>http://${esc(c.wifi.hostname||'')}.local</code>. Letters, digits and hyphens only.</div>
+    <label for="nw_name">Display name</label>
+    <input id="nw_name" value="${esc(c.bridge_name||'')}" autocomplete="off">
+    <div class="hint">Shown in Home Assistant and on this page. Spaces are fine, and it applies immediately.</div>
+    <label for="nw_mode">How this bridge gets its address</label>
+    <select id="nw_mode" onchange="wireNetForm()">
+      <option value="dhcp" ${isStatic?'':'selected'}>Automatic (DHCP)</option>
+      <option value="static" ${isStatic?'selected':''}>Static</option>
+    </select>
+    <div id="nw_static" class="${isStatic?'':'hide'}">
+      <label for="nw_ip">IP address</label><input id="nw_ip" value="${esc(c.wifi.ip||'')}" autocomplete="off">
+      <label for="nw_gw">Gateway</label><input id="nw_gw" value="${esc(c.wifi.gateway||'')}" autocomplete="off">
+      <label for="nw_sn">Subnet mask</label><input id="nw_sn" value="${esc(c.wifi.subnet||'')}" autocomplete="off">
+      <label for="nw_dns1">DNS server</label><input id="nw_dns1" value="${esc(c.wifi.dns1||'')}" autocomplete="off">
+      <div class="hint">Required as soon as anything here is configured by name — an NTP server, an MQTT broker. Without it the clock never syncs and nothing says so.</div>
+      <label for="nw_dns2">Second DNS server (optional)</label><input id="nw_dns2" value="${esc(c.wifi.dns2||'')}" autocomplete="off">
+      <div class="hint"><b>Get this wrong and the bridge disappears.</b> A wrong address does not stop it joining the WiFi — it joins, and is then simply unreachable. If it goes missing: hold BOOT for five seconds and start again from the setup portal.</div>
+    </div>
+    <label class="check"><input id="nw_ntp" type="checkbox" ${c.ntp.enabled?'checked':''}> Set the clock over NTP</label>
+    <label class="check"><input id="nw_ntpdhcp" type="checkbox" ${c.ntp.use_dhcp?'checked':''}> Use the NTP server offered by DHCP</label>
+    <label for="nw_ntps">NTP server (fallback)</label><input id="nw_ntps" value="${esc(c.ntp.server||'')}" autocomplete="off">
+    <label for="nw_tz">Timezone</label>
+    <select id="nw_tz" onchange="wireNetForm()">${tzOptions(c.ntp)}</select>
+    <span id="nw_tzc" class="${tzKnown(c.ntp)?'hide':''}">
+      <label for="nw_tzcustom">POSIX TZ string</label>
+      <input id="nw_tzcustom" value="${esc(c.ntp.timezone||'')}" autocomplete="off">
+      <div class="hint">For zones not in the list, e.g. <code>CET-1CEST,M3.5.0,M10.5.0/3</code>.</div>
+    </span>
+    <div class="acts"><button onclick="saveNetwork()">Save</button><button class="alt" onclick="togglePanel(null)">Cancel</button></div>
+    <div id="nw_msg" class="msg hide"></div></div>`;
+}
+// Hidden rather than disabled on DHCP: an empty field still on screen reads as "you may fill
+// this in", and on DHCP filling it in is exactly what the firmware refuses.
+function wireNetForm(){
+  const st=$('#nw_mode')&&$('#nw_mode').value==='static';
+  if($('#nw_static')){
+    $('#nw_static').classList.toggle('hide',!st);
+    if(st&&!$('#nw_sn').value)$('#nw_sn').value='255.255.255.0';
+  }
+  if($('#nw_tzc'))$('#nw_tzc').classList.toggle('hide',$('#nw_tz').value!=='__custom');
+}
+function accessForm(c,b){
+  return `<div class="hair" data-form="access">
+    <span class="tag">applied immediately</span>
+    ${credField('ac_user','Admin username',true)}
+    ${pwField('ac_pw','Admin password',c.security.password_set)}
+    <div class="hint">Neither half is ever sent back to this page. <b>Write down anything other than “admin”: a forgotten username needs a factory reset.</b></div>
+    <label class="check"><input id="ac_ctl" type="checkbox" ${c.security.read_only_mode===false?'checked':''}> Allow control</label>
+    <div class="hint">Off by default: the bridge only monitors. This is the outermost gate on everything it can change (stored as <code>security.read_only_mode</code>, inverted). Turning it on opens nothing by itself: the relays and inverter writes each have their own switch below.</div>
+    <label class="check"><input id="ac_iw" type="checkbox" ${(c.control||{}).inverter_writes_enabled?'checked':''}> Inverter writes enabled</label>
+    <div class="hint">Lets Home Assistant, MQTT and the REST API send setpoints (such as a power limit) to an inverter. <i>Allow control</i> must also be on. A control appears only where the device has one confirmed on real hardware, or where its device settings allow unverified writes.</div>
+    ${(b.relays||[]).length?`<label class="check"><input id="ac_rl" type="checkbox" ${(c.relays||{}).enabled?'checked':''}> Relays enabled</label>
+      <div class="hint">Both this and <i>Allow control</i> are required before a contact can move. Disabling releases every relay. See docs/drm.md for the wiring rule: a dead bridge must leave the inverter running.</div>
+      ${b.relays.map((_,i)=>`<label for="ac_r${i}">Relay ${i+1} role</label>
+        <select id="ac_r${i}" data-role="${i}" class="sh">${['none','drm0','drm1','drm2','drm3','drm4','drm5','drm6','drm7','drm8'].map(r=>
+          `<option ${r===(((c.relays||{}).roles||[])[i]||'none')?'selected':''}>${r}</option>`).join('')}</select>`).join('')}`:''}
+    <div class="acts"><button onclick="saveAccess()">Save</button><button class="alt" onclick="togglePanel(null)">Cancel</button></div>
+    <div id="ac_msg" class="msg hide"></div></div>`;
+}
+function busForm(c){
+  return `<div class="hair" data-form="bus">
+    <span class="tag warn">changes here need a restart</span>
+    <label for="bs_int">Poll interval (seconds)</label>
+    <input id="bs_int" class="sh" type="number" min="2" max="600" value="${esc((c.polling||{}).interval_seconds??10)}">
+    <div class="hint">With ${esc(invIds.length||1)} inverter${invIds.length===1?'':'s'} on one bus each is read every ${esc(((c.polling||{}).interval_seconds??10)*(invIds.length||1))} s. Faster than 5 s buys little: most inverters refresh their own registers about once a second.</div>
+    <label class="check"><input id="bs_ovr" type="checkbox" ${c.serial.override?'checked':''} onchange="wireBusForm()"> Override the line settings the driver chooses</label>
+    <div class="hint">Off, the driver configures the line itself — right for almost every install. The discovery wizard turns this on by itself when it finds a device at a profile the driver does not lead with, because the driver would otherwise go back to its own default on the next boot and the bus would fall silent.</div>
+    <div class="cols" style="margin-top:12px;max-width:620px">
+      <div><label for="bs_baud">Baud rate</label><input id="bs_baud" type="number" value="${esc(c.serial.baud_rate)}"></div>
+      <div><label for="bs_par">Parity</label><select id="bs_par">${['none','even','odd'].map(x=>
+        `<option ${c.serial.parity===x?'selected':''}>${x}</option>`).join('')}</select></div>
+      <div><label for="bs_db">Data bits</label><input id="bs_db" type="number" value="${esc(c.serial.data_bits)}"></div>
+      <div><label for="bs_sb">Stop bits</label><input id="bs_sb" type="number" value="${esc(c.serial.stop_bits)}"></div>
+    </div>
+    <div class="acts"><button onclick="saveBus()">Save</button><button class="alt" onclick="togglePanel(null)">Cancel</button></div>
+    <div id="bs_msg" class="msg hide"></div></div>`;
+}
+function wireBusForm(){
+  const on=$('#bs_ovr')&&$('#bs_ovr').checked;
+  ['bs_baud','bs_par','bs_db','bs_sb'].forEach(id=>{if($('#'+id))$('#'+id).disabled=!on});
+}
+async function scanNetworks(){
+  const btn=$('#nw_scanbtn'),msg=$('#nw_scanmsg'),pick=$('#nw_pick');
+  btn.disabled=true;msg.textContent='scanning… (takes a few seconds)';
+  try{
+    const r=await authFetch('/api/v1/wifi/scan');
+    const d=await r.json();
+    if(!r.ok)throw new Error(httpWhy(r));
+    const nets=d.networks||[];
+    // A real <select>, not a datalist: a datalist filters on the field's current value, and
+    // this field is prefilled with the active SSID, so the list looked empty for every other
+    // network. The text field stays authoritative, so hidden SSIDs remain typable.
+    pick.innerHTML='<option value="">— pick a network —</option>'+nets.map(n=>
+      `<option value="${esc(n.ssid)}">${esc(n.ssid)}  (${esc(n.rssi)} dBm)${n.open?' — open':''}</option>`).join('');
+    pick.classList.toggle('hide',!nets.length);
+    msg.textContent=nets.length+' networks found.';
+  }catch(e){msg.textContent='Scan failed: '+e.message}
+  btn.disabled=false;
+}
+
+// ---------------- config writes ----------------
+// Every panel PATCHes only its own section. That is what removes the whole class of bug the old
+// single form had: it could sit open for hours and then write its stale copy of everything over
+// changes made in another tab or by the wizard.
+let pending=[];   // human labels of saved settings still waiting for a restart
+const RESTART_NEEDED={
+  'wifi.ssid':'WiFi network','wifi.password':'WiFi password','wifi.hostname':'Hostname',
+  'wifi.ip':'IP address','wifi.gateway':'Gateway','wifi.subnet':'Subnet mask',
+  'wifi.dns1':'DNS server','wifi.dns2':'Second DNS server',
+  'mqtt.enabled':'MQTT on/off','mqtt.host':'MQTT broker','mqtt.port':'MQTT port',
+  'mqtt.username':'MQTT username','mqtt.password':'MQTT password',
+  'mqtt.base_topic':'MQTT base topic','mqtt.discovery_enabled':'Home Assistant discovery',
+  'modbus.enabled':'Modbus on/off','modbus.port':'Modbus port','modbus.unit_id':'Modbus unit id',
+  'modbus.max_clients':'Modbus max clients','modbus.idle_timeout_seconds':'Modbus idle timeout',
+  'polling.interval_seconds':'Poll interval',
+  'driver.id':'Active driver','driver.label':'First inverter name','driver.options':'Driver options',
+  'ntp.enabled':'NTP on/off','ntp.use_dhcp':'NTP via DHCP','ntp.server':'NTP server','ntp.timezone':'Timezone',
+  'serial.override':'RS485 line override','serial.baud_rate':'RS485 baud rate',
+  'serial.parity':'RS485 parity','serial.data_bits':'RS485 data bits','serial.stop_bits':'RS485 stop bits',
+  'additional_devices':'Extra inverters',
+};
+const pick_=(o,path)=>path.split('.').reduce((x,k)=>x&&x[k],o);
+async function patch(body){
+  const r=await authFetch('/api/v1/config',{method:'PATCH',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const d=await r.json().catch(()=>({}));
+  if(r.ok){
+    // Renaming the admin account invalidates the credential we just authenticated with, and
+    // nothing else would heal it -- the very next admin action would 401 straight after a
+    // successful rename. Re-key on the new name with the password half that just worked.
+    if(body.security&&body.security.admin_username){
+      const cur=atob(sessionStorage.getItem('hg_auth')||'');
+      if(cur){
+        // Only the new NAME is encoded here. What atob returns is already the UTF-8 bytes that
+        // were stored, one per character, so running the password half back through
+        // TextEncoder encodes it a second time: 'ë' (c3 ab) became c3 83 c2 ab and the rename
+        // caused exactly the 401 this re-key exists to prevent. Silent on ASCII passwords,
+        // which is why it survived (review, 2026-07-28).
+        const pw=cur.slice(cur.indexOf(':')+1);
+        sessionStorage.setItem('hg_auth',btoa(String.fromCharCode(
+          ...new TextEncoder().encode(body.security.admin_username+':'))+pw));
+        sessionStorage.setItem('hg_user',body.security.admin_username);
+      }
+    }
+    // The server is authoritative on whether a restart is needed; the map above only supplies
+    // the labels.
+    if(d.reboot_required){
+      for(const [path,label] of Object.entries(RESTART_NEEDED)){
+        const now=pick_(body,path);
+        if(now===undefined)continue;
+        if(path.endsWith('password')){if(now&&!pending.includes(label))pending.push(label);continue}
+        if(JSON.stringify(now)!==JSON.stringify(pick_(cfg,path))&&!pending.includes(label))pending.push(label);
+      }
+    }
+    cfg=d.config||d;
+    const el=$('#pending');
+    el.textContent=pending.length+' change'+(pending.length===1?'':'s')+' waiting for a restart';
+    el.classList.toggle('hide',!pending.length);
+  }
+  return {ok:r.ok,status:r.status,cancelled:r.cancelled,body:d,
+    why:(d.error&&d.error.message)||httpWhy(r)};
+}
+/// Puts text in a live region so a screen reader says it. Emptied first, so the same message twice
+/// ("Saved." after a second save) is still spoken the second time.
+function announce(text,urgent){const r=$(urgent?'#sra':'#srs');r.textContent='';setTimeout(()=>{r.textContent=text},30)}
+/// In-flight messages (cls '') are not announced: the upload and the recordings rewrite them on
+/// every progress event, which would talk over everything. Their result is announced.
+/// The banner is rewritten on every repaint and shared by two messages, so it is announced when
+/// its TEXT changes -- not when it unhides, which misses one message replacing the other.
+function showBanner(el,urgent){if(el.dataset.said!==el.textContent){el.dataset.said=el.textContent;announce(el.textContent,urgent)}
+  el.classList.remove('hide')}
+function say(sel,cls,text){const m=$(sel);if(!m)return;m.className='msg '+cls;m.innerHTML=text;m.classList.remove('hide');
+  if(cls)announce(m.textContent,cls==='err')}
+const val=id=>{const e=$('#'+id);return e?e.value:''};
+const num=id=>Number(val(id));
+const chk=id=>{const e=$('#'+id);return e?e.checked:false};
+
+async function saveMqtt(){
+  const body={mqtt:{enabled:chk('mq_en'),discovery_enabled:chk('mq_disc'),host:val('mq_host'),
+    port:num('mq_port'),base_topic:val('mq_topic')}};
+  // Credentials travel only when typed: a blank field means keep, and GET never returns them.
+  if(val('mq_user'))body.mqtt.username=val('mq_user').trim();
+  if(val('mq_pw'))body.mqtt.password=val('mq_pw');
+  const r=await patch(body);
+  if(!r.ok){say('#mq_msg','err',esc(r.why));return}
+  paintInt();
+  say('#mq_msg','ok','Saved.'+(r.body.reboot_required?' Takes effect after a restart.':''));
+}
+async function saveModbus(){
+  const r=await patch({modbus:{enabled:chk('mb_en'),port:num('mb_port'),unit_id:num('mb_unit'),
+    max_clients:num('mb_max'),idle_timeout_seconds:num('mb_idle')}});
+  if(!r.ok){say('#mb_msg','err',esc(r.why));return}
+  paintInt();
+  say('#mb_msg','ok','Saved. Takes effect after a restart.');
+}
+async function saveBus(){
+  const r=await patch({polling:{interval_seconds:num('bs_int')},
+    serial:{override:chk('bs_ovr'),baud_rate:num('bs_baud'),parity:val('bs_par'),
+            data_bits:num('bs_db'),stop_bits:num('bs_sb')}});
+  if(!r.ok){say('#bs_msg','err',esc(r.why));return}
+  say('#bs_msg','ok','Saved. Takes effect after a restart.');
+}
+async function saveNetwork(){
+  const st=val('nw_mode')==='static';
+  const body={bridge_name:val('nw_name'),
+    // On DHCP every address field is sent EMPTY, not omitted: clearing is how a bridge goes
+    // back from static, and an omitted key means "leave alone" to the patch handler.
+    wifi:{ssid:val('nw_ssid'),hostname:val('nw_host'),
+      ...(st?{ip:val('nw_ip').trim(),gateway:val('nw_gw').trim(),subnet:val('nw_sn').trim(),
+             dns1:val('nw_dns1').trim(),dns2:val('nw_dns2').trim()}
+         :{ip:'',gateway:'',subnet:'',dns1:'',dns2:''})},
+    ntp:{enabled:chk('nw_ntp'),use_dhcp:chk('nw_ntpdhcp'),server:val('nw_ntps'),
+      // The dropdown value is an IANA name; the firmware only understands the POSIX string.
+      ...(val('nw_tz')==='__custom'?{timezone:val('nw_tzcustom'),timezone_name:''}
+         :{timezone:TZBYNAME[val('nw_tz')],timezone_name:val('nw_tz')})}};
+  if(val('nw_pw'))body.wifi.password=val('nw_pw');
+  const r=await patch(body);
+  if(!r.ok){say('#nw_msg','err',esc(r.why));return}
+  say('#nw_msg','ok','Saved.'+(r.body.reboot_required?' The network settings take effect after a restart.':''));
+}
+async function saveAccess(){
+  const body={security:{read_only_mode:!chk('ac_ctl')},control:{inverter_writes_enabled:chk('ac_iw')}};
+  if(val('ac_user').trim())body.security.admin_username=val('ac_user').trim();
+  if(val('ac_pw'))body.security.admin_password=val('ac_pw');
+  const relays=document.querySelectorAll('[data-role]');
+  if($('#ac_rl'))body.relays={enabled:chk('ac_rl'),
+    roles:[...relays].map(e=>e.value)};
+  const r=await patch(body);
+  if(!r.ok){say('#ac_msg','err',esc(r.why));return}
+  paintBridge();
+  say('#ac_msg','ok','Saved and applied.');
+}
+async function saveDevice(slot){
+  // A slot the bridge could not name. Every started device is in the plan, so this should not
+  // happen -- but the arithmetic below would quietly write nothing and report success, and a
+  // Save that says "Saved" and changes nothing is the worst of the available failures.
+  if(slot<0){say('#dv_msg','err','The bridge did not say which configured row this inverter came from, so this cannot be saved. Restarting it will re-establish that.');return}
+  const opts=readOpts('dv_o_');
+  const body=slot===0
+    ?{driver:{id:val('dv_drv'),label:val('dv_label'),...(Object.keys(opts).length?{options:opts}:{})}}
+    :(()=>{
+      // The array is replaced wholesale by the API, so it travels whole -- built from the
+      // stored list with this one row rewritten, never from the DOM of the other rows.
+      const arr=((cfg.additional_devices)||[]).map(d=>({driver_id:d.driver_id,label:d.label||'',options:{...(d.options||{})}}));
+      const idx=slot-1;
+      if(idx>=0&&idx<arr.length)arr[idx]={driver_id:val('dv_drv'),label:val('dv_label'),options:opts};
+      return {additional_devices:arr};
+    })();
+  const problem=addressProblem(body);
+  if(problem){say('#dv_msg','err',esc(problem));return}
+  const r=await patch(body);
+  if(!r.ok){say('#dv_msg','err',esc(r.why));return}
+  // Said twice: at once, because the reload is 1+3N requests on a busy board, and again after
+  // it, because the reload redraws the panel the first one was written into.
+  say('#dv_msg','ok','Saved. Takes effect after a restart.');
+  invNextMs=0;await loadInverters(true);
+  say('#dv_msg','ok','Saved. Takes effect after a restart.');
+}
+/// Whether a second row of this driver can run at all, straight from the driver list. Absent on
+/// a bridge running firmware from before the field existed, and the benefit of the doubt is the
+/// right default there: the firmware still refuses the row at boot and says why, which is worse
+/// than being told now but better than a page that forbids something the bridge allows.
+function canShare(drvId){
+  const d=((drivers&&drivers.drivers)||[]).find(x=>x.id===drvId);
+  return !d||d.supports_multiple_devices!==false;
+}
+/// What the firmware would refuse, or accept and then quietly skip at boot -- said here, next
+/// to the field, rather than as `additional_devices[2].driver_id` under a Save button.
+function addressProblem(body){
+  const seen={};
+  // Drivers that poll one device per bridge, by row. planDevices() refuses the SECOND one and
+  // lets the first keep the bus, which is the same order this walks in.
+  const exclusive={};
+  const rowOf=(drvId,options)=>{
+    const drv=((drivers&&drivers.drivers)||[]).find(x=>x.id===drvId);
+    for(const o of ((drv&&drv.options)||[])){
+      const v=String((options||{})[o.key]??'').trim();
+      if(o.allowed_values&&o.allowed_values.includes('')&&v==='')
+        return 'choose a '+o.display_name.toLowerCase()+' — leaving it unset silently uses the driver default.';
+    }
+    return null;
+  };
+  const add=(drvId,options,who)=>{
+    const bad=rowOf(drvId,options);
+    if(bad)return who+': '+bad;
+    // The ADDRESS alone, not the address per driver. There is one RS485 bus, and two units
+    // answering to the same number collide on it whichever driver is polling them. More than
+    // one Modbus driver is compiled in, and they all draw from the same 1-247 numbering, so
+    // keying on driver+address let the likeliest real collision through unreported -- in the
+    // card built to report exactly that (review, 2026-07-28).
+    //
+    // Resolved through addressOf(), which falls back to the DECLARED DEFAULT the way
+    // DriverDescriptor::optionOr does. Reading stored options only was the blind spot that let
+    // addExtra hand a second inverter the address the first was already answering at; this
+    // function had the same hole and kept it a day longer, so the collision stayed reachable by
+    // typing the number in by hand and pressing Save.
+    //
+    // Said here rather than discovered at boot. A row of an exclusive driver is accepted by the
+    // API, persisted, and then skipped by planDevices() -- after the restart the owner performed
+    // to apply it. The refusal was reachable only by doing all of that first. Checked before the
+    // address, because for such a row the address is beside the point: it cannot start at any.
+    if(!canShare(drvId)){
+      if(exclusive[drvId])return who+' cannot run beside '+exclusive[drvId].toLowerCase()+
+        ': this driver polls one device per bridge. The second row is skipped at boot.';
+      exclusive[drvId]=who;
+    }
+    // No false positives from the protocols that do not address this way: an AA55 device is
+    // found by serial number and declares no address option at all, so addressOf() returns ''
+    // and it never enters the comparison.
+    const addr=addressOf(drvId,options);
+    if(addr==='')return null;
+    const key=addr;
+    if(seen[key])return who+' has the same address as '+seen[key]+'. Each inverter on the bus needs its own.';
+    seen[key]=who;
+    return null;
+  };
+  const primary=body.driver||(cfg.driver||{});
+  let p=add(primary.id,primary.options||(cfg.driver||{}).options,'The first inverter');
+  if(p)return p;
+  const arr=body.additional_devices||cfg.additional_devices||[];
+  for(let i=0;i<arr.length;i++){
+    if(!arr[i].driver_id)return 'Inverter '+(i+2)+': pick a driver, or remove the row.';
+    p=add(arr[i].driver_id,arr[i].options,'Inverter '+(i+2));
+    if(p)return p;
+  }
+  return null;
+}
+/// Removes an extra device by its position in the CONFIGURATION, which is the only handle a row
+/// that has not started yet has.
+///
+/// The removeDevice() this replaced went through invIds -- the devices that actually started at
+/// boot -- so a row
+/// added since the last restart was not in it, had no card, and therefore had no button either.
+/// The alert offering to "open Name, driver and address on the new inverter" pointed at
+/// something that did not exist, and the configuration could not be undone from the UI at all
+/// (hardware, 2026-07-29).
+async function removeExtraAt(idx){
+  const arr=(cfg.additional_devices)||[];
+  if(idx<0||idx>=arr.length){alert('That row is no longer in the configuration.');return}
+  if(!confirm('Remove this inverter from the configuration? Its entities stay in Home Assistant showing their last value.'))return;
+  const r=await patch({additional_devices:arr.filter((_,i)=>i!==idx)});
+  if(!r.ok){
+    // #dv_msg only exists inside deviceForm, and a PENDING row has no form -- just this button.
+    // say() begins with `if(!m)return`, so a refusal from that card produced nothing at all: no
+    // message, no alert, the row still there. And a refusal is not exotic; the firmware
+    // revalidates every remaining row on any change to the array, so a legacy value in a
+    // SIBLING row rejects the removal of an unrelated one, forever, in silence.
+    if($('#dv_msg'))say('#dv_msg','err',esc(r.why));
+    else alert('Could not remove that row: '+r.why);
+    return;
+  }
+  panel=null;invNextMs=0;loadInverters(true);
+}
+/// The option a driver uses to hold its bus address, or null when it addresses some other way
+/// (an AA55 device is found by serial number and declares none).
+function addressOptionOf(drvId){
+  const drv=((drivers&&drivers.drivers)||[]).find(x=>x.id===drvId);
+  return ((drv&&drv.options)||[]).find(o=>o.key==='unit_id'||o.key==='address')||null;
+}
+/// The address a device actually answers at, resolved the way the FIRMWARE resolves it: the
+/// stored option when there is one, and otherwise the option's declared default. See
+/// DriverDescriptor::optionOr -- an absent key is not an absent address.
+///
+/// Reading only the stored options is what put a second inverter straight on top of the first.
+/// A primary configured through the wizard carries options:{} and answers at its driver's
+/// default of 16, so a search over stored values alone saw nothing taken and handed out 16
+/// (found on hardware, 2026-07-29, by adding a row and watching it collide).
+function addressOf(driverId,options){
+  const opt=addressOptionOf(driverId);
+  if(!opt)return '';
+  const stored=String((options||{})[opt.key]??'').trim();
+  return stored!==''?stored:String(opt.default_value??'').trim();
+}
+async function addExtra(){
+  const arr=((cfg.additional_devices)||[]).map(d=>({driver_id:d.driver_id,label:d.label||'',options:{...(d.options||{})}}));
+  if(arr.length+1>=((S&&S.bridge&&S.bridge.max_devices)||8)){alert('This firmware polls at most '+((S&&S.bridge&&S.bridge.max_devices)||8)+' inverters.');return}
+
+  // The row has to arrive COMPLETE. It used to be pushed empty, with a comment explaining that
+  // an extra device naming no driver is refused -- which is exactly what the firmware then did,
+  // every time: "additional_devices[N].driver_id: must name a driver". The button could not
+  // work at all (reported from hardware, 2026-07-29).
+  //
+  // The primary's driver is the guess, because a second inverter on one bus is usually another
+  // of the same, and it is one dropdown away from being changed. What must NOT be guessed is
+  // the address: leaving it at the driver's default puts it on top of the primary, and two
+  // units answering to one address destroy each other's replies. So the first free one is
+  // picked here, by the same reading of the options that addressProblem() uses to complain.
+  const primary=(cfg.driver||{}).id||'';
+  if(!primary){alert('Choose a driver for the first inverter before adding a second.');return}
+  // The primary's driver is the guess below. When that driver polls one device per bridge the
+  // guess is guaranteed wrong, and the row would be accepted, persisted, and then skipped at the
+  // restart -- so it is refused here, with the reason, instead of being added.
+  if(!canShare(primary)){
+    alert('This driver polls one inverter per bridge, so a second row of it would never start. '
+      +'Change the first inverter to a driver that shares the bus, or use a second bridge.');
+    return;
+  }
+  // The driver list is what says which option holds an address. Without it this would fall
+  // through to "no address option" and hand the new row the driver's default -- straight onto
+  // the primary. Refusing for a moment beats adding a row that cannot work.
+  if(!drivers){alert('Still reading the driver list. Try again in a moment.');return}
+  const opt=addressOptionOf(primary);
+  const options={};
+  if(opt){
+    const taken=new Set([[primary,(cfg.driver||{}).options],
+                         ...arr.map(d=>[d.driver_id,d.options])]
+      .map(([id,o])=>addressOf(id,o)).filter(v=>v!==''));
+    let next=Number(opt.default_value||1);
+    const ceiling=Number(opt.max_value||247);
+    while(taken.has(String(next))&&next<=ceiling)next++;
+    // Running off the end must not fall back to a taken address -- that is the exact failure
+    // this block exists to prevent, and it would be silent.
+    if(next>ceiling){alert('Every bus address in this driver’s range is already in use.');return}
+    options[opt.key]=String(next);
+  }
+  arr.push({driver_id:primary,label:'',options});
+  const r=await patch({additional_devices:arr});
+  if(!r.ok){alert('Could not add a row: '+r.why);return}
+  invNextMs=0;await loadInverters(true);
+  alert('A row was added'+(opt?' at address '+options[opt.key]:'')+
+        '. Open “Name, driver and address” on it to set the make and the name, then restart.');
+}
+async function saveUpdateCheck(on){
+  const r=await patch({updates:{check_enabled:on}});
+  if(!r.ok){$('#upd_en').checked=!on;$('#upd_toggle_msg').textContent='Could not save: '+r.why;return}
+  $('#upd_toggle_msg').textContent=on?'Checking for updates is on.':'Checking for updates is off.';
+}
+async function reboot(sel){
+  const r=await authFetch('/api/v1/actions/reboot',{method:'POST'});
+  if(!r.ok&&r.status!==202){say(sel,'err','Restart refused: '+esc(httpWhy(r)));return}
+  pending=[];$('#pending').classList.add('hide');
+  say(sel,'ok','Restarting. This page will go blank for a few seconds — reload it after.');
+}
+async function factoryReset(){
+  if(!confirm('Erase all settings including WiFi and passwords?'))return;
+  const r=await authFetch('/api/v1/actions/factory-reset',{method:'POST'});
+  alert(r.ok?'Erased. The bridge is restarting into setup mode.':'Failed: '+httpWhy(r));
+}
+
+// ---------------- discovery wizard ----------------
+let wizStep=1, wizPoll=null, wizChosen=null, wizReport=null, wizOptions={}, wizFound={},
+    wizSavedSerial=null, wizStoredDriverId=null, wizStoredOptions={};
+const STEPS=['Mode','Probing','Candidates','Confirm','Test poll','Save'];
+function stepBar(){
+  return '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:16px">'+STEPS.map((n,i)=>
+    `<span class="tag" style="${i+1===wizStep?'border-color:var(--acc);color:var(--fg)':''}">${i+1}. ${n}</span>`).join('')+'</div>';
+}
+function wizardHtml(){
+  let h=stepBar();
+  if(wizStep===1){
+    h+=`<b>Find what is on the bus</b>
+    <div class="hint">Check the wiring and the 120 Ω termination first: an unterminated bus at the end of a long cable is the most common reason nothing answers.</div>
+    <div class="hint" style="margin-top:8px"><b>Quick</b> tries each auto-detectable driver once, on its own recommended line settings and its own default address — a few seconds. <b>Extended</b> also tries every profile and <b>sweeps addresses 1–8</b>, which is what finds a chain of inverters rather than only the one at the default address. Budget a minute. Polling stops for the whole run either way.</div>
+    <div class="hint" style="margin-top:8px">Probing never writes a register and never starts or stops the inverter. One exception, and it is not new: on protocols where the bridge <i>registers</i> devices, being discovered means being handed a bus address — there is no read-only way to find such a device at all.</div>
+    <div class="acts">
+      <button onclick="startDiscovery(false)">Run quick discovery</button>
+      <button class="alt" onclick="startDiscovery(true)">Run extended discovery</button>
+      <button class="alt" onclick="wizStep=4;paintInverters()">Skip — choose a driver myself</button>
+    </div>`;
+  }else if(wizStep===2){
+    h+=`<b>Probing</b><div class="hint">Talking to the bus… normal polling is paused.</div>
+      <div class="hint">${esc(wizReport?wizReport.status:'starting')}${wizReport&&wizReport.elapsed_ms?' · '+Math.round(wizReport.elapsed_ms/1000)+' s':''}</div>`;
+  }else if(wizStep===3){
+    const c=(wizReport&&wizReport.candidates)||[];
+    const swept=(wizReport&&wizReport.swept_addresses)||[];
+    const sweptText=swept.length?`Addresses ${esc(swept[0])}–${esc(swept[swept.length-1])} and each driver's own default were tried.`:'';
+    h+=`<b>What answered</b><div class="hint">${esc(wizReport?wizReport.reason:'')}</div>`;
+    if(!c.length)h+=`<div class="hint" style="margin-top:8px">Nothing was identified. ${sweptText||'The quick scan only tries each driver\u2019s default line speed and default address — run the <b>extended</b> scan to try all of them, and addresses 1–8.'} Then check the wiring: A/B swapped is the most common cause, then termination, then a missing ground.</div>`;
+    const unk=(wizReport&&wizReport.unidentified_addresses)||[];
+    if(unk.length){
+      h+=`<div class="msg err" style="display:block"><b>Traffic at ${unk.length===1?'an address':'addresses'} with no device identified.</b>
+        <ul style="margin:8px 0 0 20px">${unk.map(u=>`<li>Address <b>${esc(u.address)}</b> (${esc(u.driver_id)}): ${esc(u.note)}</li>`).join('')}</ul>
+        <div class="hint">On a chain of identical inverters this usually means two are still on the same address — their replies collide. Put one unit on the bus at a time to confirm, then reassign.</div></div>`;
+    }
+    // Devices, not cards: two drivers can both claim one physical inverter, and telling someone
+    // to add "3 devices" when two of the cards are one unit produces the duplicate-id collision
+    // the boot loop refuses.
+    const deviceCount=new Set(c.map(x=>x.driver_id+'@'+(x.address??''))).size;
+    if(deviceCount>1)h+=`<div class="hint" style="margin-top:8px">${esc(deviceCount)} devices answered. ${sweptText} This configures one — add the rest afterwards, using the addresses below.</div>`;
+    if(wizReport&&wizReport.candidates_omitted>0)h+=`<div class="hint">${esc(wizReport.candidates_omitted)} further lower-scoring candidate(s) are not shown.</div>`;
+    for(const x of c){
+      h+=`<div style="border:1px solid var(--line);border-radius:8px;padding:12px;margin-top:12px">
+        <div class="between"><b>${esc(x.display_name)}</b><span class="tag">${esc(x.confidence)}/100</span></div>
+        <table>
+        <tr><td class="dim">Driver</td><td>${esc(x.driver_id)} <span class="tag">${esc(x.support_level)}</span></td></tr>
+        <tr><td class="dim">Bus address</td><td>${x.address!=null?'<b>'+esc(x.address)+'</b>'
+          :(swept.length?'<span class="dim">assigned by the protocol</span>'
+                        :'<span class="dim">not probed — the quick scan does not sweep addresses</span>')}</td></tr>
+        <tr><td class="dim">Line settings tried</td><td>${x.serial_profile?`${esc(x.serial_profile.baud_rate)} ${esc(x.serial_profile.data_bits)}${esc(String(x.serial_profile.parity)[0].toUpperCase())}${esc(x.serial_profile.stop_bits)}, timeout ${esc(x.serial_profile.response_timeout_ms)} ms`:'—'}</td></tr>
+        <tr><td class="dim">Replied</td><td>${x.responded?'yes':'no'}</td></tr>
+        <tr><td class="dim">Checksum valid</td><td>${x.checksum_valid?'yes':'no'}</td></tr>
+        <tr><td class="dim">Repeat probe agreed</td><td>${x.consistent?'yes':'<b>no — score halved</b>'}</td></tr>
+        <tr><td class="dim">Detected</td><td>${esc(x.detected_manufacturer||'—')} ${esc(x.detected_model||'')}</td></tr>
+        <tr><td class="dim">Serial number</td><td>${esc(x.serial_number||'—')}</td></tr>
+        <tr><td class="dim">Evidence</td><td>${(x.evidence||[]).map(e=>'· '+esc(e)).join('<br>')||'—'}</td></tr>
+        </table>
+        <div class="acts"><button data-act="wiz-pick" data-val="${esc(x.driver_id)}" data-opts="${esc(JSON.stringify(x.options||{}))}">Choose this device</button></div>
+      </div>`;
+    }
+    h+=`<div class="acts"><button class="alt" onclick="wizStep=1;paintInverters()">Back</button></div>`;
+    // The dead end this exists for: discovery has finished and named nothing, and the only
+    // remaining advice used to be "check your wiring". A raw capture is the next real step, and
+    // it is the first thing docs/adding-a-device.md asks a contributor for.
+    if(!c.length)h+=`<div class="hair">${captureHtml()}</div>`;
+  }else if(wizStep===4){
+    h+=`<b>Confirm</b>
+      <div class="hint">Nothing is saved until the last step. An uncertain match is never selected for you: reading the wrong register map produces believable numbers. Which is why the map is a field here and not an assumption — probing identifies the <i>protocol</i>, never the model.</div>
+      <label for="wz_drv">Driver</label><select id="wz_drv" onchange="wizRenderOpts()"></select>
+      <div id="wz_opts" data-form="wiz"></div>
+      <div id="wz_note" class="msg err hide">Pick a register map first — it cannot be detected, and the wrong one produces believable numbers.</div>
+      <div class="acts">
+        <button id="wz_go" disabled onclick="wizConfirm()">Confirm and test</button>
+        <button class="alt" onclick="wizStep=3;paintInverters()">Back</button></div>`;
+  }else if(wizStep===5){
+    h+=`<b>Test poll</b>
+      <div class="hint">This polls the configuration the bridge is <b>running now</b> — the driver is built once at boot, so nothing chosen above is in force yet. Useful for "is anything alive on this bus", not for confirming the register map. Check that after the restart, by the number of readings published.</div>
+      <div id="wz_tp" class="hint">Polling…</div>`;
+  }else if(wizStep===6){
+    h+=`<b>Saved</b><div class="hint">The driver is stored. It takes effect after a restart.</div>`;
+    if(wizSavedSerial&&wizSavedSerial.override)h+=`<div class="hint">This device answered at <b>${esc(wizSavedSerial.baud_rate)} ${esc(wizSavedSerial.data_bits)}${esc(String(wizSavedSerial.parity)[0].toUpperCase())}${esc(wizSavedSerial.stop_bits)}</b>, which is not this driver's default, so those line settings were saved with it. Change or clear that under <b>Bus &amp; polling</b>.</div>`;
+    if(wizSavedSerial&&wizSavedSerial.override===false)h+=`<div class="hint">This device answered at the driver's own default, so no line override is stored — the driver decides. Any override left from an earlier run has been switched off.</div>`;
+    h+=`<div class="acts"><button onclick="reboot('#wz_msg')">Restart now</button>
+      <button class="alt" onclick="panel=null;paintInverters()">Later</button></div>
+      <div id="wz_msg" class="msg hide"></div>`;
+  }
+  return h;
+}
+function wizPick(id,options){wizChosen=id;wizFound=options||{};wizStep=4;paintInverters()}
+async function startDiscovery(extended){
+  panel='wiz';
+  // wizFound is cleared, not merely reassigned on the next pick: it outranks the stored
+  // configuration in the confirm step, so a leftover address would propose a device nobody chose.
+  wizStep=2;wizReport=null;wizChosen=null;wizFound={};paintInverters();
+  const r=await authFetch('/api/v1/actions/discover'+(extended?'?extended=true':''),{method:'POST'});
+  if(r.cancelled||r.status===401){wizStep=1;paintInverters();return}
+  if(!r.ok&&r.status!==202){wizStep=1;paintInverters();alert('Could not start discovery: '+httpWhy(r));return}
+  clearInterval(wizPoll);
+  wizPoll=setInterval(async()=>{
+    try{wizReport=await getJson('/api/v1/discovery')}catch(e){return}
+    if(wizReport.busy){if(panel==='wiz')paintInverters();return}
+    clearInterval(wizPoll);
+    if(wizReport.auto_selected){wizChosen=wizReport.selected_driver_id;wizFound=wizReport.selected_options||{}}
+    wizStep=3;paintInverters();
+  },1000);
+}
+async function wizLoadDrivers(){
+  const sel=$('#wz_drv');
+  if(!sel)return;
+  if(!drivers)drivers=await getJson('/api/v1/drivers');
+  if(!cfg)cfg=await getJson('/api/v1/config');
+  wizStoredDriverId=cfg.driver.id;wizStoredOptions=cfg.driver.options||{};
+  sel.innerHTML=(drivers.drivers||[]).map(x=>
+    `<option value="${esc(x.id)}" ${x.id===wizChosen?'selected':''}>${esc(x.display_name)} (${esc(x.support_level)})</option>`).join('');
+  wizRenderOpts();
+}
+function wizRenderOpts(){
+  const box=$('#wz_opts');if(!box)return;
+  const id=($('#wz_drv')||{}).value;
+  const drv=((drivers&&drivers.drivers)||[]).find(x=>x.id===id);
+  // Seeded from what is STORED when this is the driver already configured. Rendering declared
+  // defaults unconditionally meant re-running the wizard silently rewrote a working
+  // {profile:"mic_tl_x", unit_id:"3"} back to the defaults and reported success. What the
+  // device ANSWERED at wins over both -- that is the whole point of sweeping.
+  const stored=(id===wizStoredDriverId)?wizStoredOptions:{};
+  const merged={...stored,...(id===wizChosen?wizFound:{})};
+  box.innerHTML=optionFields(drv,merged,'wz_o_');
+  const missing=[...box.querySelectorAll('[data-mustpick]')].some(e=>e.value==='');
+  $('#wz_go').disabled=missing;
+  $('#wz_note').classList.toggle('hide',!missing);
+}
+function wizConfirm(){
+  // Captured on the way out: the step change replaces this subtree, so reading the fields later
+  // would silently save nothing.
+  wizChosen=($('#wz_drv')||{}).value||null;
+  wizOptions=readOpts('wz_o_');
+  wizStep=5;paintInverters();testPoll();
+}
+async function testPoll(){
+  const r=await authFetch('/api/v1/actions/poll',{method:'POST'});
+  const el=()=>$('#wz_tp');
+  if(!r.ok&&r.status!==202){if(el())el().textContent='Poll refused: '+httpWhy(r);return}
+  // The poll runs on the RS485 task and re-registers first -- three bus transactions before the
+  // measurement. 1500 ms showed the pre-poll state.
+  setTimeout(async()=>{
+    let s;try{s=await getJson('/api/v1/status')}catch(e){return}
+    const p=s.measurements&&s.measurements['ac.power.total'];
+    if(!el())return;
+    el().innerHTML=`Inverter online: <b>${esc(s.device.online)}</b> · data valid: <b>${esc(s.device.data_valid)}</b><br>
+      AC power: <b>${p&&p.value!==null?esc(p.value)+' W':'unknown'}</b> · serial: <b>${esc(s.device.serial_number||'—')}</b>
+      <div class="acts"><button onclick="saveDriver()">Save this driver</button></div>`;
+  },3000);
+}
+/// What to store for the line, given the candidate that answered.
+///
+/// Extended discovery tries every profile a driver advertises, so a device can reply at one the
+/// driver does not lead with; saving the driver alone then means the next boot configures the
+/// driver's first profile and the bus goes quiet. Returns {override:false} rather than null when
+/// the match IS the default -- a PATCH without `serial` leaves the stored value alone, so
+/// omitting the key made the wizard a one-way ratchet.
+async function discoveredSerialOverride(id){
+  const cand=((wizReport&&wizReport.candidates)||[]).find(c=>c.driver_id===id);
+  const found=cand&&cand.serial_profile;
+  if(!found)return null;
+  if(!drivers){try{drivers=await getJson('/api/v1/drivers')}catch(e){return null}}
+  const drv=((drivers.drivers)||[]).find(d=>d.id===id);
+  const def=drv&&(drv.serial_profiles||[])[0];
+  if(!def)return null;
+  if(def.baud_rate===found.baud_rate&&def.parity===found.parity&&
+     def.data_bits===found.data_bits&&def.stop_bits===found.stop_bits)return {override:false};
+  return {override:true,baud_rate:found.baud_rate,parity:found.parity,
+          data_bits:found.data_bits,stop_bits:found.stop_bits};
+}
+async function saveDriver(){
+  if(!wizChosen){alert('No driver selected.');wizStep=4;paintInverters();return}
+  const body={driver:{id:wizChosen}};
+  if(Object.keys(wizOptions).length)body.driver.options=wizOptions;
+  const serial=await discoveredSerialOverride(wizChosen);
+  if(serial)body.serial=serial;
+  const r=await patch(body);
+  if(!r.ok){alert('Save failed: '+r.why);return}
+  wizSavedSerial=serial;wizStep=6;paintInverters();
+}
+
+// ---------------- raw bus capture ----------------
+let capTimer=null, capture=null;
+function captureHtml(){
+  return `<div style="margin-top:12px">
+    <div class="hint"><b>Polling stops for the whole recording</b>, and the bridge stays silent throughout: it only listens. Make the other end talk while it runs — start the vendor app, plug in the monitoring dongle, or wait for its own poll cycle.</div>
+    <label for="cap_baud">Listen at</label>
+    <select id="cap_baud" class="sh">${[9600,19200,38400,57600,115200].map(b=>`<option ${b===9600?'selected':''}>${b}</option>`).join('')}</select>
+    <div class="hint">The baud rate is part of what you do not know yet. Guess, look at the result, try another: a <b>wrong</b> rate gives plenty of bytes and <b>no valid checksums</b>, which is exactly how you tell. 9600 first — it is by far the most common.</div>
+    <label for="cap_par">Parity</label>
+    <select id="cap_par" class="sh">${['none','even','odd'].map(p=>`<option>${p}</option>`).join('')}</select>
+    <label for="cap_secs">Record for (seconds)</label>
+    <input id="cap_secs" class="sh" type="number" value="30" min="1" max="300">
+    <div class="acts"><button onclick="startCapture()">Start recording</button></div>
+    <div id="cap_msg" class="msg hide"></div><div id="cap_out"></div></div>`;
+}
+async function startCapture(){
+  const q='?seconds='+(Number(val('cap_secs'))||30)+'&baud='+val('cap_baud')+'&parity='+val('cap_par');
+  say('#cap_msg','','Starting…');$('#cap_out').innerHTML='';
+  const r=await authFetch('/api/v1/actions/capture'+q,{method:'POST'});
+  if(!r.ok&&r.status!==202){
+    const d=await r.json().catch(()=>({}));
+    say('#cap_msg','err',esc((d.error&&d.error.message)||httpWhy(r)));return;
+  }
+  say('#cap_msg','','Recording… make the other device talk now.');
+  if(capTimer)clearInterval(capTimer);
+  capTimer=setInterval(pollCapture,1000);
+}
+async function pollCapture(){
+  // The panel can be replaced while a capture runs. Stop rather than throw on a null every
+  // second for the rest of the session -- the report is still there to fetch.
+  if(!$('#cap_msg')){clearInterval(capTimer);capTimer=null;return}
+  let d;try{d=await getJson('/api/v1/capture')}catch(e){return}
+  if(d.status==='requested'||d.status==='running'){
+    say('#cap_msg','','Recording… '+Math.round((d.elapsed_ms||0)/1000)+' of '+(d.requested_seconds||0)+
+      ' s — '+(d.summary?d.summary.bytes:0)+' bytes so far.');
+    return;
+  }
+  clearInterval(capTimer);capTimer=null;
+  if(d.status==='failed'){say('#cap_msg','err','Could not record: '+esc(d.error||'unknown'));return}
+  if(d.status==='idle')return;
+  renderCapture(d);
+}
+function renderCapture(d){
+  capture=d;
+  const s=d.summary||{}, ok=(s.modbus_crc_ok||0)+(s.aa55_frames_ok||0);
+  // The verdict, stated rather than left to be inferred from a table of hex. Bytes with no valid
+  // checksum is a wrong baud rate, which is a different problem from a silent bus -- telling
+  // them apart is most of the value of doing this at all.
+  if(!s.bytes)say('#cap_msg','err','Nothing at all on the line at '+esc(d.line.baud_rate)+
+    ' baud. Either the device said nothing while this ran, or the wiring is wrong (A/B swapped is the usual one).');
+  else if(!ok)say('#cap_msg','err',esc(s.bytes)+' bytes, but not one valid checksum. That is what a wrong baud rate looks like — try another from the list. It can also mean a protocol that is neither Modbus RTU nor AA55, which the hex below is still worth keeping.');
+  else say('#cap_msg','ok',esc(s.frames)+' frames, '+esc(s.bytes)+' bytes, '+esc(ok)+
+    ' with a valid checksum at '+esc(d.line.baud_rate)+' baud. That is the right line speed.');
+  $('#cap_out').innerHTML=`
+    ${s.truncated?'<div class="msg err" style="display:block">Stopped early — the frame limit was reached. The beginning is kept, which is the part a handshake needs.</div>':''}
+    <table><thead><tr><th class="n">Time</th><th class="n">Gap</th><th class="n">Len</th><th>Checksum</th><th>Bytes</th></tr></thead><tbody>
+      ${(d.frames||[]).map(f=>`<tr><td class="n">${esc(f.offset_ms)} ms</td><td class="n dim">${esc(f.gap_before_ms)} ms</td>
+        <td class="n">${esc(f.length)}</td>
+        <td>${f.modbus_crc_ok?'<span style="color:var(--ok)">Modbus</span>':f.aa55_ok?'<span style="color:var(--ok)">AA55</span>':'<span class="dim">—</span>'}</td>
+        <td><code style="word-break:break-all">${esc(f.hex)}</code></td></tr>`).join('')}
+    </tbody></table>
+    <div class="acts"><button onclick="downloadCapture()">Download as a text file</button></div>
+    <div class="hint">Attach it to an issue. Note what the device is and what was talking to it while this ran — that context is the part nobody can recover from the bytes.</div>`;
+}
+function downloadCapture(){
+  const d=capture;if(!d)return;
+  const s=d.summary||{};
+  const lines=['# Heliograph raw RS485 capture',
+    '# line: '+d.line.baud_rate+' baud, '+d.line.parity+' parity, '+d.line.data_bits+' data bits, '+d.line.stop_bits+' stop bits',
+    '# frame boundaries cut on '+d.line.idle_gap_ms+' ms of silence',
+    '# '+s.frames+' frames, '+s.bytes+' bytes, '+(s.modbus_crc_ok||0)+' valid Modbus CRC, '+
+      (s.aa55_frames_ok||0)+' valid AA55'+(s.truncated?' (stopped at the frame limit)':''),
+    '#','# time_ms  gap_ms  len  checksum  bytes',
+    ...(d.frames||[]).map(f=>String(f.offset_ms).padStart(8)+'  '+String(f.gap_before_ms).padStart(6)+'  '+
+      String(f.length).padStart(3)+'  '+(f.modbus_crc_ok?'modbus  ':f.aa55_ok?'aa55    ':'-       ')+'  '+f.hex)];
+  saveBlob(new Blob([lines.join('\n')+'\n'],{type:'text/plain'}),'heliograph-capture-'+d.line.baud_rate+'.txt');
+}
+// ---------------- register reader ----------------
+// For working out a register map without a rebuild per guess: ask, see the raw words. Reads
+// only -- the bridge sends 0x03/0x04 and nothing else -- so it is safe on a register nobody has
+// identified yet. Kept in a variable like the driver capture, so a repaint keeps the answer.
+let regTimer=null, regRead=null;
+function regReadHtml(){
+  return `<div class="card" style="margin-top:12px">
+    <div class="between"><b>Read registers</b>
+      <button class="alt pill" onclick="startRegRead()">Read</button></div>
+    <div class="hint"><b>Read-only.</b> One read takes the place of one poll, on the line settings the bridge is already using. Every view of the raw words is shown, because signedness, scale and word order are usually what you are trying to find out.</div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px">
+      <label for="rr_unit" style="margin:0">Unit</label>
+      <input id="rr_unit" class="tiny" type="number" value="1" min="1" max="247" style="width:64px">
+      <select id="rr_space" class="tiny"><option value="holding">holding (03)</option><option value="input">input (04)</option></select>
+      <label for="rr_addr" style="margin:0">Register</label>
+      <input id="rr_addr" class="tiny" type="number" min="0" max="65535" style="width:96px">
+      <label for="rr_count" style="margin:0">Count</label>
+      <input id="rr_count" class="tiny" type="number" value="2" min="1" max="16" style="width:64px">
+    </div>
+    <div id="rr_msg" class="msg hide"></div><div id="rr_out"></div></div>`;
+}
+async function startRegRead(){
+  const addr=val('rr_addr').trim();
+  if(addr===''){say('#rr_msg','err','Enter a register number.');return}
+  const q='?unit='+encodeURIComponent(val('rr_unit'))+'&space='+encodeURIComponent(val('rr_space'))+
+    '&address='+encodeURIComponent(addr)+'&count='+encodeURIComponent(val('rr_count'));
+  say('#rr_msg','','Reading…');$('#rr_out').innerHTML='';regRead=null;
+  const r=await authFetch('/api/v1/actions/read-registers'+q,{method:'POST'});
+  if(!r.ok&&r.status!==202){
+    const d=await r.json().catch(()=>({}));
+    say('#rr_msg','err',esc((d.error&&d.error.message)||httpWhy(r)));return;
+  }
+  if(regTimer)clearInterval(regTimer);
+  const started=Date.now();
+  // Keeps polling when the tab is left, so the answer is there on return. A read waits behind a
+  // running discovery sweep, which can take a minute or more: say so instead of calling it lost.
+  regTimer=setInterval(async()=>{
+    const waited=Date.now()-started;
+    if(waited>180000){clearInterval(regTimer);regTimer=null;say('#rr_msg','err','No answer from the bridge in 3 minutes.');return}
+    let d;try{d=await getJson('/api/v1/registers')}catch(e){return}
+    if(d.status!=='done'){if(waited>5000)say('#rr_msg','','Queued — the bus is busy with something else, the read goes out after it.');return}
+    clearInterval(regTimer);regTimer=null;renderRegRead(d);
+  },1000);
+}
+const REG_RESULT={timeout:'Nothing answered. Check the unit id, and that this register space exists on the device.',
+  exception:'The device answered and refused',crc:'Bytes arrived with a bad checksum — a wiring or line-speed problem, not the register.',
+  protocol:'An answer came back, but not to this question (wrong unit or a malformed frame).',
+  transport_error:'The bridge could not send on the bus.'};
+function renderRegRead(d){
+  regRead=d;
+  if(!$('#rr_out'))return;
+  const where=`unit ${esc(d.unit)}, ${esc(d.space)} ${esc(d.address)}`+(d.count>1?`–${esc(d.address+d.count-1)}`:'');
+  if(d.result!=='ok'){
+    const why=REG_RESULT[d.result]||esc(d.result);
+    say('#rr_msg','err',`${where}: ${why}${d.result==='exception'?` (exception ${esc(d.exception_code)}${d.exception_code===2?', illegal data address: the device has no such register':''})`:''}`);
+    return;
+  }
+  say('#rr_msg','ok',where);
+  const v=d.values||[], s16=x=>x>=32768?x-65536:x, s32=x=>x>=2147483648?x-4294967296:x;
+  const rows=v.map((x,i)=>{
+    const nx=v[i+1], hi=nx===undefined?null:x*65536+nx, lo=nx===undefined?null:nx*65536+x;
+    return `<tr><td>${esc(d.address+i)}</td><td><code>0x${x.toString(16).toUpperCase().padStart(4,'0')}</code></td>
+      <td>${esc(x)}</td><td>${esc(s16(x))}</td>
+      <td>${hi===null?'—':esc(hi)+' / '+esc(s32(hi))}</td><td>${lo===null?'—':esc(lo)+' / '+esc(s32(lo))}</td></tr>`;
+  }).join('');
+  $('#rr_out').innerHTML=`<div style="overflow-x:auto"><table style="margin-top:12px"><tr><th>Register</th><th>Hex</th><th>u16</th><th>s16</th>
+    <th>32-bit, this word high<br><span class="dim">u32 / s32</span></th><th>32-bit, this word low<br><span class="dim">u32 / s32</span></th></tr>${rows}</table></div>
+    <div class="hint">Raw words, before any scale. A 32-bit value spans this register and the next.</div>`;
+}
+
+// ---------------- driver capture: recording the conversation we already have ----------------
+// Lives on Health, not in the troubleshooting flow. That flow only appears when discovery names
+// nothing, which is exactly the bridge this cannot help -- there is no driver talking to record.
+let dcapTimer=null, driverCapture=null;
+function driverCaptureHtml(){
+  return `<div class="card" style="margin-top:12px">
+    <div class="between"><b>Record the driver's own conversation</b>
+      <button class="alt pill" onclick="startDriverCapture()">Start recording</button></div>
+    <div class="hint"><b>Polling continues</b> — that traffic is the recording. Nothing is
+      interrupted and the inverter keeps reporting throughout. Use this to check what the bridge
+      actually puts on the wire against the protocol document, or to attach real bytes to a bug
+      report when you have no RS485 tap at the inverter.</div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px">
+      <label for="dcap_secs" style="margin:0">Record for</label>
+      <input id="dcap_secs" class="tiny" type="number" value="30" min="1" max="300" style="width:80px">
+      <span class="hint" style="margin:0">seconds — a poll cycle or two is usually enough</span>
+    </div>
+    <div id="dcap_msg" class="msg hide"></div><div id="dcap_out"></div></div>`;
+}
+async function startDriverCapture(){
+  // No line settings: there is a working driver, so the bridge knows the line and the API
+  // refuses the parameters rather than recording at something other than what you asked for.
+  const q='?mode=driver&seconds='+(Number(val('dcap_secs'))||30);
+  say('#dcap_msg','','Starting…');$('#dcap_out').innerHTML='';driverCapture=null;
+  const r=await authFetch('/api/v1/actions/capture'+q,{method:'POST'});
+  if(!r.ok&&r.status!==202){
+    const d=await r.json().catch(()=>({}));
+    say('#dcap_msg','err',esc((d.error&&d.error.message)||httpWhy(r)));return;
+  }
+  say('#dcap_msg','','Recording while the bridge polls…');
+  if(dcapTimer)clearInterval(dcapTimer);
+  dcapTimer=setInterval(pollDriverCapture,1000);
+}
+async function pollDriverCapture(){
+  if(!$('#dcap_msg')){clearInterval(dcapTimer);dcapTimer=null;return}
+  let d;try{d=await getJson('/api/v1/capture/driver')}catch(e){return}
+  if(d.status==='requested'||d.status==='running'){
+    // No byte count while it runs: the frames belong to the bus task until it is done, so the
+    // report genuinely has nothing to show yet. Claiming "0 bytes so far" would read as a
+    // silent bus rather than as a report that is not finished.
+    say('#dcap_msg','','Recording… '+Math.round((d.elapsed_ms||0)/1000)+' of '+(d.requested_seconds||0)+' s.');
+    return;
+  }
+  clearInterval(dcapTimer);dcapTimer=null;
+  if(d.status==='idle')return;
+  renderDriverCapture(d);
+}
+function renderDriverCapture(d){
+  driverCapture=d;
+  const s=d.summary||{}, sent=s.sent||0, got=s.received||0;
+  // The verdict first, and it is a different verdict from the passive mode's. There the question
+  // was "is the line speed right"; here the line is known, so the question is whether anything
+  // answered.
+  if(!sent)say('#dcap_msg','err','The bridge sent nothing at all during the recording. Either no device is configured, or the poll interval is longer than the window — try a longer recording.');
+  else if(!got)say('#dcap_msg','err',esc(sent)+' requests went out and nothing came back. The bridge is talking and the device is not answering: check the address, the wiring, and whether the inverter is awake.');
+  else say('#dcap_msg','ok',esc(sent)+' requests, '+esc(got)+' replies, '+esc(s.bytes)+' bytes at '+esc(d.line.baud_rate)+' baud.');
+  $('#dcap_out').innerHTML=`
+    ${s.truncated?'<div class="msg err" style="display:block">Stopped early — a limit was reached. The beginning is kept.</div>':''}
+    <table><thead><tr><th class="n">Time</th><th></th><th class="n">Gap</th><th class="n">Len</th><th>Checksum</th><th>Cut by</th><th>Bytes</th></tr></thead><tbody>
+      ${(d.frames||[]).map(f=>`<tr><td class="n">${esc(f.offset_ms)} ms</td>
+        <td>${f.direction==='tx'?'<b>→</b>':'<span style="color:var(--ok)">←</span>'}</td>
+        <td class="n dim">${esc(f.gap_before_ms)} ms</td>
+        <td class="n">${esc(f.length)}</td>
+        <td>${f.modbus_crc_ok?'<span style="color:var(--ok)">Modbus</span>':f.aa55_ok?'<span style="color:var(--ok)">AA55</span>':'<span class="dim">—</span>'}</td>
+        <td class="dim">${esc(f.cut_by==='byte_cap'?'split':f.cut_by==='capture_full'?'full':f.cut_by==='direction_change'?'turn':f.cut_by==='idle_gap'?'silence':'end')}</td>
+        <td><code style="word-break:break-all">${esc(f.hex)}</code></td></tr>`).join('')}
+    </tbody></table>
+    <div class="hint"><b>→</b> is the bridge asking, <b>←</b> is the device answering. The gap on a
+      reply is how long that device took — which is what a driver's read timeout has to cover.
+      <b>split</b> in the last column means the record hit its byte limit, so those bytes and the
+      next row's may belong to one frame; <b>full</b> means the recording ran out of room there
+      and nothing after it was kept.</div>
+    <div class="acts"><button onclick="downloadDriverCapture()">Download as a text file</button></div>`;
+}
+function downloadDriverCapture(){
+  const d=driverCapture;if(!d)return;
+  const s=d.summary||{};
+  const lines=['# Heliograph driver capture (the bridge kept polling throughout)',
+    '# line: '+d.line.baud_rate+' baud, '+d.line.parity+' parity, '+d.line.data_bits+' data bits, '+d.line.stop_bits+' stop bits',
+    '# '+s.frames+' records, '+s.bytes+' bytes, '+(s.sent||0)+' sent, '+(s.received||0)+' received, '+
+      (s.modbus_crc_ok||0)+' valid Modbus CRC, '+(s.aa55_frames_ok||0)+' valid AA55'+
+      (s.truncated?' (stopped at a limit)':''),
+    '#','# dir  time_ms  gap_ms  len  checksum  cut_by            bytes',
+    ...(d.frames||[]).map(f=>(f.direction==='tx'?'-> ':'<- ')+String(f.offset_ms).padStart(8)+'  '+
+      String(f.gap_before_ms).padStart(6)+'  '+String(f.length).padStart(3)+'  '+
+      (f.modbus_crc_ok?'modbus  ':f.aa55_ok?'aa55    ':'-       ')+'  '+String(f.cut_by).padEnd(16)+'  '+f.hex)];
+  saveBlob(new Blob([lines.join('\n')+'\n'],{type:'text/plain'}),'heliograph-driver-capture.txt');
+}
+function saveBlob(blob,name){
+  const url=URL.createObjectURL(blob);
+  const a=document.createElement('a');a.href=url;a.download=name;
+  // In the DOM before the click: Firefox ignores a synthetic click on a detached anchor, so a
+  // download that works in Chrome does nothing at all there, silently.
+  document.body.appendChild(a);a.click();a.remove();
+  // Revoked on the next tick: Safari has not started the download when click() returns.
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+
+// ---------------- backup and restore ----------------
+// Nothing is staged on the bridge between preview and apply, which is why applying re-sends the
+// file rather than confirming a token: there is no server-side session to expire, to be raced
+// by a second tab, or to apply something other than what was on screen.
+let rsPending=null;
+async function downloadBackup(){
+  const withSecrets=chk('bk_sec');
+  say('#bk_msg','','Preparing…');
+  const r=await authFetch('/api/v1/config/backup'+(withSecrets?'?secrets=true':''));
+  if(!r.ok){say('#bk_msg','err','Could not export: '+esc(httpWhy(r)));return}
+  const text=await r.text();
+  let name='heliograph-backup.json';
+  const cd=(r.headers.get&&r.headers.get('Content-Disposition'))||'';
+  const m=cd.match(/filename="([^"]+)"/);
+  if(m)name=m[1];
+  saveBlob(new Blob([text],{type:'application/json'}),name);
+  say('#bk_msg','ok','Downloaded '+esc(name)+(withSecrets?' — it contains passwords in plain text.':' — no passwords in it.'));
+}
+async function previewRestore(){
+  $('#rs_pv').innerHTML='';
+  const f=$('#rs_file').files[0];
+  if(!f){say('#rs_msg','err','Choose a backup file first.');return}
+  let text;try{text=await f.text()}catch(e){say('#rs_msg','err','Could not read that file: '+esc(e.message));return}
+  say('#rs_msg','','Checking the file…');
+  const r=await authFetch('/api/v1/config/restore?dry_run=true',
+    {method:'POST',headers:{'Content-Type':'application/json'},body:text});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok){say('#rs_msg','err',esc((d.error&&d.error.message)||httpWhy(r)));return}
+  rsPending=text;
+  $('#rs_msg').classList.add('hide');
+  const b=d.backup||{};
+  const src=[b.firmware_version?'written by firmware '+esc(b.firmware_version):'',
+    b.exported_at?'on '+esc(String(b.exported_at).replace('T',' ').replace('Z',' UTC')):'',
+    b.includes_secrets?'<b>contains passwords</b>':'contains no passwords'].filter(Boolean).join(' · ');
+  if(!d.change_count){
+    $('#rs_pv').innerHTML=`<div class="msg ok" style="display:block">This backup matches the bridge's current configuration exactly — nothing would change.<div class="hint">${src}</div></div>`;
+    return;
+  }
+  $('#rs_pv').innerHTML=`<div class="hint">${src}</div>
+    <table><thead><tr><th>Setting</th><th>Now</th><th>After restore</th></tr></thead><tbody>
+    ${(d.changes||[]).map(c=>`<tr><td>${esc(c.field)}</td><td class="dim">${esc(c.before)}</td><td><b>${esc(c.after)}</b></td></tr>`).join('')}
+    </tbody></table>
+    <div class="hint">${esc(d.change_count)} setting(s) would change.${
+      d.reboot_required?' The bridge <b>restarts</b> afterwards — some of these only take effect at boot.':''}${
+      d.rollback_exists?' You already have an undo point from an earlier restore; this <b>replaces</b> it, so undoing afterwards comes back to the configuration the bridge has right now.':''}</div>
+    <div class="acts"><button onclick="applyRestore()">Apply these ${esc(d.change_count)} change(s)</button></div>`;
+}
+async function applyRestore(){
+  if(rsPending===null){say('#rs_msg','err','Preview the file again before applying.');return}
+  $('#rs_pv').innerHTML='';
+  say('#rs_msg','','Applying…');
+  const r=await authFetch('/api/v1/config/restore',
+    {method:'POST',headers:{'Content-Type':'application/json'},body:rsPending});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok){say('#rs_msg','err',esc((d.error&&d.error.message)||httpWhy(r)));return}
+  rsPending=null;
+  say('#rs_msg','ok','Restored '+esc(d.changed_fields||0)+' setting(s).'+
+    (d.reboot_required?' The bridge is restarting — reload this page in ~30 seconds.':' No restart needed.')+
+    (d.rollback_stored?' To go back, press “Undo the last restore” in the Backup card.':' No undo was stored — the flash was full.'));
+}
+async function undoRestore(){
+  if(!confirm('Go back to the configuration this bridge had before the last restore?'))return;
+  say('#bk_msg','','Rolling back…');
+  const r=await authFetch('/api/v1/actions/undo-restore',{method:'POST'});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok){say('#bk_msg','err',esc((d.error&&d.error.message)||httpWhy(r)));return}
+  say('#bk_msg','ok','Rolled back.'+(d.rebooting?' The bridge is restarting — reload in ~30 seconds.':' No restart needed.')+
+    ' Pressing this again returns to the restored configuration.');
+}
+
+// ---------------- firmware update ----------------
+// The check runs HERE, in your browser, never on the bridge -- which is what keeps "works with
+// no internet at all" true for the device. The feed comes from GitHub Pages rather than the
+// release assets, because release downloads redirect to a host that sends no CORS headers.
+const UPDATE_FEED='https://timdebruijn.github.io/heliograph/';
+let updLatest=null;
+async function updatesEnabled(){
+  if(window.__updEnabled!==undefined)return window.__updEnabled;
+  try{const c=cfg||await getJson('/api/v1/config');window.__updEnabled=!(c.updates&&c.updates.check_enabled===false)}
+  catch(e){window.__updEnabled=false}
+  return window.__updEnabled;
+}
+// Not a string compare, and that is the whole point: "0.9.0" sorts ABOVE "0.14.0" as text, so a
+// naive version nags forever about a downgrade. Checked by tools/check_web_js.py in node.
+function semver(text){
+  const m=/^\s*v?(\d{1,5})\.(\d{1,5})\.(\d{1,5})(?!\d|\.\d)/.exec(String(text||''));
+  return m?[+m[1],+m[2],+m[3]]:null;
+}
+function isNewer(current,candidate){
+  const a=semver(current), b=semver(candidate);
+  if(!a||!b)return false;
+  for(let i=0;i<3;i++){if(b[i]!==a[i])return b[i]>a[i]}
+  return false;
+}
+/// Silent on every failure: no internet, a captive portal, a blocked domain and a rewritten feed
+/// all mean "say nothing", never an error on a page whose job is showing solar production.
+async function checkForUpdate(manual){
+  if(!S||!S.bridge)return null;
+  try{
+    const r=await fetch(UPDATE_FEED+'latest.json',{cache:'no-store'});
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    const d=await r.json();
+    if(!semver(d.version))throw new Error('unrecognised feed');
+    updLatest=d;
+  }catch(e){updLatest=null;return manual?{error:e.message}:null}
+  const newer=isNewer(S.bridge.firmware_version,updLatest.version);
+  const badge=$('#updbadge');
+  if(badge)badge.classList.toggle('hide',!newer);
+  return {newer,latest:updLatest.version};
+}
+async function gotoUpdate(){
+  goTab('bridge');
+  const c=$('#updcard');
+  if(c)window.scrollTo({top:Math.max(0,c.getBoundingClientRect().top+window.scrollY-80),behavior:'smooth'});
+}
+function updRender(){
+  const box=$('#updbox');if(!box)return;
+  const cur=(S&&S.bridge&&S.bridge.firmware_version)||'unknown';
+  if(!updLatest){
+    box.innerHTML=`<div class="hint">Running <b>${esc(cur)}</b>. No release information — either the check is off, or this browser could not reach github.io.</div>`;
+    return;
+  }
+  const board=(S&&S.bridge&&S.bridge.board_id)||'';
+  const asset=(updLatest.boards||{})[board];
+  if(!isNewer(cur,updLatest.version)){
+    box.innerHTML=`<div class="hint">Running <b>${esc(cur)}</b>, which is the latest release (<b>${esc(updLatest.version)}</b>).</div>`;
+    return;
+  }
+  if(!asset){
+    // A release carrying no image for this board says so, rather than offering a button that
+    // would hand the bridge somebody else's firmware.
+    box.innerHTML=`<div class="msg err" style="display:block">Release <b>${esc(updLatest.version)}</b> is available but carries no image for this board (<code>${esc(board||'unknown')}</code>). Nothing to install from here.</div>`;
+    return;
+  }
+  box.innerHTML=`<div class="msg ok" style="display:block"><b>${esc(updLatest.version)}</b> is available. You are running ${esc(cur)}.
+      ${safeUrl(updLatest.notes_url)?`<a href="${esc(safeUrl(updLatest.notes_url))}" target="_blank" rel="noopener noreferrer">Release notes</a>`:''}</div>
+    <div class="hint">${Math.round((asset.size||0)/1024)} kB. Your browser downloads it and hands it to the bridge, which checks it against the checksum from the release before writing anything. That proves the image arrived intact — it is not a signature, and does not prove who built it.</div>
+    <div class="acts"><button id="upd_btn" onclick="installUpdate()">Install ${esc(updLatest.version)}</button></div>
+    <div id="upd_prog" class="prog" role="progressbar" aria-label="Firmware upload" aria-valuemin="0" aria-valuemax="100"><div></div></div>
+    <div id="upd_msg" class="msg hide"></div>`;
+}
+async function manualCheck(){
+  const box=$('#updbox');
+  if(box)box.innerHTML='<div class="hint">Checking…</div>';
+  const r=await checkForUpdate(true);
+  if(r&&r.error){
+    box.innerHTML=`<div class="msg err" style="display:block">Could not reach the release feed: ${esc(r.error)}. This browser needs internet access for the check; the bridge itself never makes this request.</div>`;
+    return;
+  }
+  updRender();
+}
+// XMLHttpRequest, not fetch: fetch cannot report UPLOAD progress, and a minute of silent
+// "uploading…" reads as a hang.
+function upload(url,blob,filename,btnSel,progSel,msgSel,done){
+  const btn=$(btnSel), pb=$(progSel), pf=pb&&pb.firstElementChild;
+  let nextSaid=25;
+  const send=mayRetry=>{
+    const x=new XMLHttpRequest();
+    x.open('POST',url);
+    x.setRequestHeader('Authorization','Basic '+sessionStorage.getItem('hg_auth'));
+    x.upload.onprogress=e=>{
+      if(!e.lengthComputable)return;
+      const p=Math.round(e.loaded/e.total*100);
+      if(pf)pf.style.width=p+'%';
+      if(pb)pb.setAttribute('aria-valuenow',p);
+      // say() keeps progress quiet; a quarter at a time is enough to know it is moving.
+      // At 100 % the wait that follows is the flash write, so that is what gets said.
+      if(p>=nextSaid){announce(p<100?p+'%':'Upload complete, verifying and writing flash.');nextSaid=Math.floor(p/25)*25+25}
+      say(msgSel,'',p<100?'Uploading to the bridge… '+p+'%':'Upload complete — verifying the checksum and writing flash…');
+    };
+    x.onload=()=>{
+      if(x.status===401&&mayRetry){
+        clearAuth();
+        askAuth(true).then(ok=>{if(ok)send(false);else{if(btn)btn.disabled=false;say(msgSel,'err','Cancelled.')}});
+        return;
+      }
+      let d={};try{d=JSON.parse(x.responseText)}catch(e){}
+      if(pb)pb.style.display='none';
+      if(x.status<200||x.status>=300){
+        if(btn)btn.disabled=false;
+        say(msgSel,'err','Refused: '+esc((d.error&&d.error.message)||('HTTP '+x.status))+' — the running firmware is untouched.');
+        return;
+      }
+      say(msgSel,'ok',done);
+    };
+    x.onerror=()=>{if(pb)pb.style.display='none';if(btn)btn.disabled=false;
+      say(msgSel,'err','Upload failed: network error — the running firmware is untouched.')};
+    say(msgSel,'','Uploading to the bridge… 0%');
+    announce('Uploading to the bridge.');nextSaid=25;
+    if(pb){pb.style.display='block';pf.style.width='0%';pb.setAttribute('aria-valuenow',0)}
+    if(btn)btn.disabled=true;
+    // FormData: the browser sets the multipart boundary itself; setting Content-Type by hand
+    // here breaks the upload.
+    const fd=new FormData();fd.append('firmware',blob,filename);
+    x.send(fd);
+  };
+  send(true);
+}
+// Prove the password BEFORE any work: the OTA POST is the first request that checks it, so a
+// typo used to cost a 1.3 MB download (and its upload) before the bridge said 401. /logs is a
+// cheap admin-gated GET behind the same check as /ota; authFetch() re-asks on a wrong password,
+// as everywhere else. Times out after 10 s and never throws: both callers re-enable their
+// button on false.
+async function adminProven(msgSel){
+  let r;
+  try{r=await authFetch('/api/v1/logs?limit=1',{timeoutMs:10000})}
+  catch(e){say(msgSel,'err','Could not reach the bridge: '+esc(e.message)+' — nothing was sent.');return false}
+  if(r.ok)return true;
+  const d=await r.json().catch(()=>({}));
+  const why=r.cancelled?'Cancelled':r.status===401&&!(d.error&&d.error.message)?'Wrong password':
+    esc((d.error&&d.error.message)||httpWhy(r)).replace(/\.$/,'');
+  say(msgSel,'err',why+' — nothing was sent.');
+  return false;
+}
+async function otaUpload(){
+  const f=$('#ota_file').files[0];
+  if(!f){say('#ota_msg','err','Choose a firmware .bin first.');return}
+  // Disabled across the check: upload() disables it too, but only once the check is done, and a
+  // second click in between would start a second OTA sharing this progress bar.
+  $('#ota_btn').disabled=true;
+  if(!await adminProven('#ota_msg')){$('#ota_btn').disabled=false;return}
+  upload('/api/v1/ota',f,f.name,'#ota_btn','#ota_prog','#ota_msg',
+    'Verified and installed. Rebooting into the new firmware — reload this page in ~15 seconds.');
+}
+async function installUpdate(){
+  const board=(S&&S.bridge&&S.bridge.board_id)||'';
+  const asset=(updLatest&&(updLatest.boards||{})[board])||null;
+  if(!asset)return;
+  $('#upd_btn').disabled=true;
+  if(!await adminProven('#upd_msg')){$('#upd_btn').disabled=false;return}
+  say('#upd_msg','','Downloading '+esc(asset.file)+'…');
+  let blob;
+  try{
+    const r=await fetch(UPDATE_FEED+asset.file,{cache:'no-store'});
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    blob=await r.blob();
+  }catch(e){
+    $('#upd_btn').disabled=false;
+    say('#upd_msg','err','Could not download the image: '+esc(e.message)+' — nothing was sent to the bridge.');
+    return;
+  }
+  // Checked here even though the firmware hashes it: it costs nothing and turns "the firmware
+  // refused it" into "the download was truncated", which is a different problem with a
+  // different fix.
+  if(asset.size&&blob.size!==asset.size){
+    $('#upd_btn').disabled=false;
+    say('#upd_msg','err','Download is '+blob.size+' bytes, expected '+asset.size+' — truncated. Nothing was sent to the bridge.');
+    return;
+  }
+  // board and sha256 both travel: the firmware refuses an image built for another board, and one
+  // that does not hash to what the release promised -- before the boot partition flips.
+  upload('/api/v1/ota?board='+encodeURIComponent(board)+'&sha256='+encodeURIComponent(asset.sha256||''),
+    blob,asset.file,'#upd_btn','#upd_prog','#upd_msg',
+    'Verified and installed. Rebooting into '+esc(updLatest.version)+' — reload this page in ~15 seconds.');
+}
+
+// ---------------- timezones ----------------
+// [city, POSIX TZ, IANA name] per region. GENERATED from the IANA tzdata -- do not hand-edit.
+// The firmware only ever receives the POSIX string; the IANA name is stored alongside purely so
+// this dropdown can re-select the exact city that was picked (many cities share one POSIX
+// string).
+const TZ={"Europe":[["Amsterdam","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Amsterdam"],["Andorra","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Andorra"],["Astrakhan","<+04>-4","Europe/Astrakhan"],["Athens","EET-2EEST,M3.5.0/3,M10.5.0/4","Europe/Athens"],["Belfast","GMT0BST,M3.5.0/1,M10.5.0","Europe/Belfast"],["Belgrade","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Belgrade"],["Berlin","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Berlin"],["Bratislava","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Bratislava"],["Brussels","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Brussels"],["Bucharest","EET-2EEST,M3.5.0/3,M10.5.0/4","Europe/Bucharest"],["Budapest","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Budapest"],["Busingen","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Busingen"],["Chisinau","EET-2EEST,M3.5.0/3,M10.5.0/4","Europe/Chisinau"],["Copenhagen","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Copenhagen"],["Dublin","GMT0IST,M3.5.0/1,M10.5.0","Europe/Dublin"],["Gibraltar","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Gibraltar"],["Guernsey","GMT0BST,M3.5.0/1,M10.5.0","Europe/Guernsey"],["Helsinki","EET-2EEST,M3.5.0/3,M10.5.0/4","Europe/Helsinki"],["Isle of Man","GMT0BST,M3.5.0/1,M10.5.0","Europe/Isle_of_Man"],["Istanbul","<+03>-3","Europe/Istanbul"],["Jersey","GMT0BST,M3.5.0/1,M10.5.0","Europe/Jersey"],["Kaliningrad","EET-2","Europe/Kaliningrad"],["Kiev","EET-2EEST,M3.5.0/3,M10.5.0/4","Europe/Kiev"],["Kirov","MSK-3","Europe/Kirov"],["Kyiv","EET-2EEST,M3.5.0/3,M10.5.0/4","Europe/Kyiv"],["Lisbon","WET0WEST,M3.5.0/1,M10.5.0","Europe/Lisbon"],["Ljubljana","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Ljubljana"],["London","GMT0BST,M3.5.0/1,M10.5.0","Europe/London"],["Luxembourg","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Luxembourg"],["Madrid","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Madrid"],["Malta","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Malta"],["Mariehamn","EET-2EEST,M3.5.0/3,M10.5.0/4","Europe/Mariehamn"],["Minsk","<+03>-3","Europe/Minsk"],["Monaco","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Monaco"],["Moscow","MSK-3","Europe/Moscow"],["Nicosia","EET-2EEST,M3.5.0/3,M10.5.0/4","Europe/Nicosia"],["Oslo","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Oslo"],["Paris","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Paris"],["Podgorica","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Podgorica"],["Prague","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Prague"],["Riga","EET-2EEST,M3.5.0/3,M10.5.0/4","Europe/Riga"],["Rome","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Rome"],["Samara","<+04>-4","Europe/Samara"],["San Marino","CET-1CEST,M3.5.0,M10.5.0/3","Europe/San_Marino"],["Sarajevo","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Sarajevo"],["Saratov","<+04>-4","Europe/Saratov"],["Simferopol","MSK-3","Europe/Simferopol"],["Skopje","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Skopje"],["Sofia","EET-2EEST,M3.5.0/3,M10.5.0/4","Europe/Sofia"],["Stockholm","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Stockholm"],["Tallinn","EET-2EEST,M3.5.0/3,M10.5.0/4","Europe/Tallinn"],["Tirane","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Tirane"],["Tiraspol","EET-2EEST,M3.5.0/3,M10.5.0/4","Europe/Tiraspol"],["Ulyanovsk","<+04>-4","Europe/Ulyanovsk"],["Uzhgorod","EET-2EEST,M3.5.0/3,M10.5.0/4","Europe/Uzhgorod"],["Vaduz","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Vaduz"],["Vatican","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Vatican"],["Vienna","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Vienna"],["Vilnius","EET-2EEST,M3.5.0/3,M10.5.0/4","Europe/Vilnius"],["Volgograd","MSK-3","Europe/Volgograd"],["Warsaw","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Warsaw"],["Zagreb","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Zagreb"],["Zaporozhye","EET-2EEST,M3.5.0/3,M10.5.0/4","Europe/Zaporozhye"],["Zurich","CET-1CEST,M3.5.0,M10.5.0/3","Europe/Zurich"]],"America":[["Anchorage","AKST9AKDT,M3.2.0,M11.1.0","America/Anchorage"],["Argentina/Buenos Aires","<-03>3","America/Argentina/Buenos_Aires"],["Bogota","<-05>5","America/Bogota"],["Caracas","<-04>4","America/Caracas"],["Chicago","CST6CDT,M3.2.0,M11.1.0","America/Chicago"],["Denver","MST7MDT,M3.2.0,M11.1.0","America/Denver"],["Halifax","AST4ADT,M3.2.0,M11.1.0","America/Halifax"],["Havana","CST5CDT,M3.2.0/0,M11.1.0/1","America/Havana"],["Lima","<-05>5","America/Lima"],["Los Angeles","PST8PDT,M3.2.0,M11.1.0","America/Los_Angeles"],["Mexico City","CST6","America/Mexico_City"],["New York","EST5EDT,M3.2.0,M11.1.0","America/New_York"],["Phoenix","MST7","America/Phoenix"],["Santiago","<-04>4<-03>,M9.1.6/24,M4.1.6/24","America/Santiago"],["Sao Paulo","<-03>3","America/Sao_Paulo"],["St Johns","NST3:30NDT,M3.2.0,M11.1.0","America/St_Johns"],["Toronto","EST5EDT,M3.2.0,M11.1.0","America/Toronto"],["Vancouver","MST7","America/Vancouver"]],"Asia":[["Almaty","<+05>-5","Asia/Almaty"],["Baghdad","<+03>-3","Asia/Baghdad"],["Baku","<+04>-4","Asia/Baku"],["Bangkok","<+07>-7","Asia/Bangkok"],["Dhaka","<+06>-6","Asia/Dhaka"],["Dubai","<+04>-4","Asia/Dubai"],["Ho Chi Minh","<+07>-7","Asia/Ho_Chi_Minh"],["Hong Kong","HKT-8","Asia/Hong_Kong"],["Jakarta","WIB-7","Asia/Jakarta"],["Jerusalem","IST-2IDT,M3.4.4/26,M10.5.0","Asia/Jerusalem"],["Kabul","<+0430>-4:30","Asia/Kabul"],["Karachi","PKT-5","Asia/Karachi"],["Kathmandu","<+0545>-5:45","Asia/Kathmandu"],["Kolkata","IST-5:30","Asia/Kolkata"],["Kuala Lumpur","<+08>-8","Asia/Kuala_Lumpur"],["Manila","PST-8","Asia/Manila"],["Riyadh","<+03>-3","Asia/Riyadh"],["Seoul","KST-9","Asia/Seoul"],["Shanghai","CST-8","Asia/Shanghai"],["Singapore","<+08>-8","Asia/Singapore"],["Taipei","CST-8","Asia/Taipei"],["Tashkent","<+05>-5","Asia/Tashkent"],["Tbilisi","<+04>-4","Asia/Tbilisi"],["Tehran","<+0330>-3:30","Asia/Tehran"],["Tokyo","JST-9","Asia/Tokyo"],["Yangon","<+0630>-6:30","Asia/Yangon"]],"Africa":[["Abidjan","GMT0","Africa/Abidjan"],["Accra","GMT0","Africa/Accra"],["Addis Ababa","EAT-3","Africa/Addis_Ababa"],["Algiers","CET-1","Africa/Algiers"],["Cairo","EET-2EEST,M4.5.5/0,M10.5.4/24","Africa/Cairo"],["Casablanca","XXX-2<+01>-1,0/0,J365/23","Africa/Casablanca"],["Johannesburg","SAST-2","Africa/Johannesburg"],["Lagos","WAT-1","Africa/Lagos"],["Nairobi","EAT-3","Africa/Nairobi"],["Tunis","CET-1","Africa/Tunis"]],"Australia":[["Adelaide","ACST-9:30ACDT,M10.1.0,M4.1.0/3","Australia/Adelaide"],["Brisbane","AEST-10","Australia/Brisbane"],["Darwin","ACST-9:30","Australia/Darwin"],["Hobart","AEST-10AEDT,M10.1.0,M4.1.0/3","Australia/Hobart"],["Melbourne","AEST-10AEDT,M10.1.0,M4.1.0/3","Australia/Melbourne"],["Perth","AWST-8","Australia/Perth"],["Sydney","AEST-10AEDT,M10.1.0,M4.1.0/3","Australia/Sydney"]],"Pacific":[["Auckland","NZST-12NZDT,M9.5.0,M4.1.0/3","Pacific/Auckland"],["Fiji","<+12>-12","Pacific/Fiji"],["Guam","ChST-10","Pacific/Guam"],["Honolulu","HST10","Pacific/Honolulu"],["Tahiti","<-10>10","Pacific/Tahiti"]],"Atlantic":[["Azores","<-01>1<+00>,M3.5.0/0,M10.5.0/1","Atlantic/Azores"],["Canary","WET0WEST,M3.5.0/1,M10.5.0","Atlantic/Canary"],["Cape Verde","<-01>1","Atlantic/Cape_Verde"],["Reykjavik","GMT0","Atlantic/Reykjavik"]],"Indian":[["Maldives","<+05>-5","Indian/Maldives"],["Mauritius","<+04>-4","Indian/Mauritius"],["Reunion","<+04>-4","Indian/Reunion"]],"UTC":[["UTC","UTC0","UTC"]]};
+const TZBYNAME={};for(const g in TZ)for(const [city,posix,name] of TZ[g])TZBYNAME[name]=posix;
+function tzKnown(ntp){
+  if(ntp.timezone_name&&TZBYNAME[ntp.timezone_name]===ntp.timezone)return ntp.timezone_name;
+  for(const g in TZ)for(const e of TZ[g])if(e[1]===ntp.timezone)return e[2];
+  return null;
+}
+function tzOptions(ntp){
+  const sel=tzKnown(ntp);
+  let h='';
+  for(const g in TZ){
+    h+=`<optgroup label="${esc(g)}">`+TZ[g].map(([city,posix,name])=>
+      `<option value="${esc(name)}" ${name===sel?'selected':''}>${esc(city)}</option>`).join('')+'</optgroup>';
+  }
+  return h+`<option value="__custom" ${sel===null?'selected':''}>Custom (POSIX string)…</option>`;
+}
+
+// ---------------- paint and refresh ----------------
+/// True while the reader is in the middle of using a control on the current tab.
+///
+/// Every paint replaces a tab's innerHTML wholesale, which destroys and rebuilds the elements
+/// inside it. Do that to an OPEN <select> and it shuts -- and since refresh() runs on every
+/// event the bridge emits, up to once a second, the driver list on the Inverters tab could not
+/// be read at all: it closed before you reached the bottom of it (reported from hardware,
+/// 2026-07-29). A half-typed address or label went the same way.
+///
+/// Asked of the focused element rather than of a flag, because the question is "is somebody
+/// using this right now", and a select holds focus for exactly as long as its popup is open.
+/// A repaint requested BY the page -- a wizard step, a driver change -- calls its paint
+/// function directly and is unaffected; only the timer-driven path defers.
+function readerIsBusy(){
+  const el=document.activeElement;
+  if(!el||el===document.body)return false;
+  const tag=el.tagName;
+  if(tag==='SELECT'||tag==='TEXTAREA')return true;
+  if(tag!=='INPUT')return false;
+  // Only the ones a repaint can actually rob. A checkbox commits the moment it is clicked and
+  // then KEEPS focus, so counting it here would freeze its tab for as long as the reader sits
+  // looking at the box they just ticked -- silently, which is the worse failure of the two.
+  // Buttons are excluded by the same test: a nav button holds focus after a tab switch, and
+  // treating that as "busy" would have stopped the Live tab updating the moment you opened it.
+  return !['checkbox','radio','button','submit','reset'].includes((el.type||'').toLowerCase());
+}
+/// Last signature drawn per tab, so a tab whose content has not moved is left alone.
+let drawn={};
+/// Redraws only when something the tab SHOWS has changed.
+///
+/// Rebuilding identical markup is not free. innerHTML replaces the elements underneath it, and
+/// everything the reader put there that is not in the configuration goes with them: a ticked
+/// box, a chosen file, an open dropdown, the scroll position. On the Bridge tab that meant
+/// "include passwords" unticking itself and a selected backup file disappearing, every few
+/// seconds, because the tab was being rebuilt for no reason at all (reported 2026-07-29).
+///
+/// The signature must contain what the tab RENDERS and nothing that merely ticks beside it. The
+/// first version of this took everything the tab reads, which included the clock -- so the
+/// signature changed every second and the whole exercise bought nothing. Fields that move on
+/// their own are updated in place instead; see liveFields().
+function drawIfChanged(key,signature,draw){
+  const sig=JSON.stringify(signature);
+  if(drawn[key]===sig)return;
+  drawn[key]=sig;
+  draw();
+}
+/// The bridge clock: its last reading plus the time since that reading arrived. /status is not
+/// fetched every second, so the clock ticks here -- and liveFields() uses the same text, so a
+/// repaint between fetches does not snap it back to the older reading.
+function clockText(){
+  const b=(S&&S.bridge)||{};
+  if(!b.time_synced)return 'not synced';
+  if(!b.time)return '—';
+  const t=new Date(new Date(b.time.replace(' ','T')).getTime()+Date.now()-sAt);
+  if(isNaN(t))return b.time;
+  const z=n=>String(n).padStart(2,'0');
+  return `${t.getFullYear()}-${z(t.getMonth()+1)}-${z(t.getDate())} ${z(t.getHours())}:${z(t.getMinutes())}:${z(t.getSeconds())}`;
+}
+/// The handful of readouts that move without anything being configured. Written straight into
+/// their own nodes, so the card around them is never rebuilt to keep a clock ticking.
+function liveFields(){
+  const b=(S&&S.bridge)||{};
+  const wifi=$('#bridge_wifi'), clock=$('#bridge_clock');
+  if(wifi)wifi.textContent=b.wifi_rssi_dbm!=null?' · '+b.wifi_rssi_dbm+' dBm':'';
+  if(clock)clock.textContent=clockText();
+  const d=liveDiag();
+  const set=(id,html)=>{const e=$(id);if(e)e.innerHTML=html};
+  set('#h_polls',`${esc(sp(d.poll_success_total??'—'))}<span class="u"> · ${esc(sp(d.poll_failure_total??0))} failed</span>`);
+  set('#h_bus',`${esc(sp((d.checksum_error_total||0)+(d.rs485_timeout_total||0)+(d.invalid_frame_total||0)))}<span class="u"> since boot</span>`);
+  set('#h_mem',`${esc(kb(d.free_heap_bytes))}<span class="u"> · low ${esc(kb(d.minimum_free_heap_bytes))}</span>`);
+  set('#h_up',`${esc(d.uptime_seconds!=null?up(d.uptime_seconds):'—')}<span class="u"> · ${esc(why(d.reset_reason,d))}</span>`);
+  // The whole Counters card, not four tiles: everything in it moves, and the tile above it
+  // showing a different uptime from the row below was the tell that half of it had frozen.
+  const counters=$('#h_counters');
+  if(counters)counters.innerHTML=countersHtml();
+}
+/// A repaint somebody ASKED for. Always draws, whatever is open or focused: opening a panel,
+/// switching tabs, saving a form. Anything that skipped here would be a button that does
+/// nothing.
+///
+/// This split is not decoration. The guards below used to sit in paint() itself, and
+/// togglePanel() calls paint() straight after setting `panel` -- so every Change button on the
+/// Bridge and Integrations tabs opened a panel that was then never rendered. No form, no error,
+/// no way to reach the network settings, the admin password, a backup restore or a manual
+/// firmware upload. Found by review, 2026-07-29, after my own tests missed it: they only ever
+/// opened panels on the Inverters tab, which redraws through loadInverters() instead.
+function paint(){ paintChrome(); liveFields(); drawTab(); }
+/// The five-second refresh arriving. Same drawing, but it yields to whoever is using the page.
+function paintTick(){
+  paintChrome();
+  liveFields();
+  // The chrome above is a handful of text nodes and always safe to redraw. The tab below is
+  // not, so a reader mid-interaction keeps what is on screen until they are done with it.
+  if(readerIsBusy())return;
+  // An OPEN PANEL is work in progress, and the timer has no business rebuilding underneath it.
+  // Focus alone was not enough: a firmware upload showing progress, a raw-bus recording running
+  // its thirty seconds, a discovery sweep -- none of those hold focus, and all of them had the
+  // page rebuilt out from under them every few seconds while they ran (reported 2026-07-29).
+  //
+  // liveFields() has already run, so the numbers beside the panel stay current. What is frozen
+  // is the markup, and only for as long as something is deliberately open.
+  if(panel)return;
+  drawTab();
+}
+function drawTab(){
+  const b=(S&&S.bridge)||{};
+  if(tab==='live')paintLive();
+  else if(tab==='inv')paintInverters();
+  // Configuration AND the connection states this tab exists to report. Leaving those out is
+  // the mirror of the bug being fixed: MQTT drops, a Modbus client attaches, and the page keeps
+  // showing what was true a minute ago because nothing in its signature moved. Found by listing
+  // what the function renders against what the signature covers, not by reading it.
+  else if(tab==='int')drawIfChanged('int',
+    [cfg,panel,pending.length,b.mqtt_connected,b.modbus_listening,b.modbus_clients,
+     ((S&&S.devices)||[]).length],
+    paintInt);
+  // Structure only: which filter, whether the log is paused, the level in the dropdown, and
+  // whether a crash dump is on board. Not one counter -- those tick every poll, and including
+  // them would rebuild the log and throw the reader back to the top of it every few seconds.
+  else if(tab==='health')drawIfChanged('health',
+    [logFilter,logPaused,cfg&&cfg.logging&&cfg.logging.level,!!diag,
+     (diag||{}).coredump_present,(diag||{}).coredump_task,(diag||{}).coredump_pc,
+     // Signed in or not: the log block offers a sign-in link instead of the log itself, so it
+     // is structure. Read from sessionStorage rather than a helper -- there is no authed(),
+     // which I found by calling one (review, 2026-07-29).
+     (diag||{}).coredump_cause_name,!!sessionStorage.getItem('hg_auth')],
+    paintHealth);
+  // Configuration, the restart queue, which panel is open, and the two identity fields that
+  // only change across an update. NOT the clock and NOT the signal strength -- liveFields()
+  // above keeps those current without touching anything around them.
+  else if(tab==='bridge')drawIfChanged('bridge',
+    [cfg,panel,pending,b.firmware_version,b.hostname,b.board_id,b.time_synced,updLatest],
+    paintBridge);
+}
+// One refresh in flight at a time. Every SSE event calls this, about once a second, and on WiFi
+// a /status reply can take two or three seconds: without the guard the requests piled up four
+// deep on the bridge, and the first refresh raced the first event so /config, /diagnostics and
+// /drivers were each fetched more than once. A call that lands mid-flight is not dropped -- it
+// asks for exactly one more pass when the current one finishes, so nothing goes stale.
+let refreshBusy=false, refreshAgain=false, bootTried=0;
+async function refresh(){
+  if(refreshBusy){refreshAgain=true;return}
+  refreshBusy=true;
+  try{await refreshOnce()}
+  finally{refreshBusy=false;if(refreshAgain){refreshAgain=false;refresh()}}
+}
+async function refreshOnce(){
+  lastFetch=Date.now();
+  try{
+    S=await getJson('/api/v1/status');
+    sAt=Date.now();
+    // One request feeds the whole Live tab: /status already carries devices[] and totals, so
+    // the fleet rows need no per-device fetch. The sparkline series come from here too.
+    const tot=S.totals||{}, fleet=S.devices||[];
+    // Same question, same answer as the headline above it: see isFleet().
+    if(isFleet(S))record('all',tot.ac_power_w);
+    else record('all',(S.measurements&&S.measurements['ac.power.total']||{}).value);
+    for(const f of fleet)record('d:'+f.id,f.ac_power_w);
+    saveHist();
+    // /config, then /diagnostics (unauthenticated, and every tab shows something from it), but
+    // NOT awaited: the first paint needs only /status, and on a fresh load these two used to
+    // stand between it and the skeleton, one round trip each. Still one after the other, as
+    // before -- the board sees no more requests at once than it did. Each repaints when it
+    // lands; drawTab's signatures carry cfg and diag, so the tabs that use them redraw.
+    // At most one round per 10 s, so a request that fails is not retried every tick.
+    if((!cfg||!diag)&&Date.now()-bootTried>10000){
+      bootTried=Date.now();
+      (async()=>{
+        if(!cfg){
+          // A cfg some other path set meanwhile (a save, the wizard) is newer: kept.
+          try{const c=await getJson('/api/v1/config');if(!cfg)cfg=c;paintTick()}catch(e){}
+        }
+        if(!diag){await loadDiag();if(diag)paintTick()}
+      })();
+    }
+    if(!drivers&&(tab==='inv'))
+      {try{drivers=await getJson('/api/v1/drivers')}catch(e){}}
+    // Once per page load, and only when it is switched on. Fired here because this is the first
+    // moment the running version is known -- and only once cfg is in, or updatesEnabled() would
+    // fetch /config a second time alongside the request started above.
+    if(!window.__updChecked&&cfg){
+      window.__updChecked=true;
+      updatesEnabled().then(on=>{if(on)checkForUpdate(false).then(()=>{if(tab==='bridge')updRender()})});
+    }
+    if(tab==='health'){if(diagStale())await loadDiag();paintTick();if(!logPaused)loadLogs(false);return}
+    if(tab==='inv')loadInverters(false);
+    paintTick();
+  }catch(e){
+    const el=$('#banner');
+    el.textContent='Cannot reach the bridge: '+e.message;
+    showBanner(el,true);
+  }
+}
+
+// SSE is an optimisation, not the transport: if it drops, the interval below keeps the page
+// live. And while it IS alive the interval backs off to a heartbeat -- the old fixed 5 s poll
+// ran on top of an event stream emitting up to once a second, on the board that is also driving
+// the RS485 bus.
+let es=null, lastEvent=0, sseRetry=0, lastFetch=0, lastPolls=null, sAt=0;
+// The event fires about once a second, but the inverter is polled every few seconds at best, so
+// most events carry nothing /status would not repeat. It names the poll count; refetch when that
+// moved, or when the last fetch is 5 s old -- the floor that keeps the chips, uptime and memory
+// moving between polls. An event without the count (older firmware) refetches, as it always did.
+function stateWantsRefresh(data,now){
+  let p=null;
+  try{p=JSON.parse(data).polls}catch(e){}
+  if(p==null||p!==lastPolls||now-lastFetch>=5000){lastPolls=p;return true}
+  return false;
+}
+// No stream while the tab is hidden, and never two: a pending retry finds one already open and
+// leaves it. A tab forgotten in the background otherwise held one of the bridge's four SSE slots
+// and fetched /status every second for as long as the browser stayed open.
+function connect(){
+  if(document.hidden||es)return;
+  try{
+    const s=es=new EventSource('/api/v1/events');
+    s.addEventListener('open',()=>{sseRetry=0});
+    s.addEventListener('state',ev=>{lastEvent=Date.now();if(stateWantsRefresh(ev.data,lastEvent))refresh()});
+    // Backoff with jitter, 5-10 s first and at most a minute: tabs refused at the client cap,
+    // or all of them on a bridge that is rebooting, must not come back in lockstep.
+    s.onerror=()=>{
+      s.close();if(es!==s)return;  // already replaced or closed on purpose: nothing to retry
+      es=null;retryConnect();
+    };
+  }catch(e){es=null;retryConnect()}
+}
+function retryConnect(){setTimeout(connect,Math.min(60000,10000*2**sseRetry++)*(0.5+Math.random()/2))}
+function onVisibility(){
+  if(document.hidden){if(es){es.close();es=null}}
+  else{refresh();connect()}
+}
+document.addEventListener('visibilitychange',onVisibility);
+refresh();connect();
+setInterval(()=>{if(!document.hidden&&Date.now()-lastEvent>15000)refresh()},5000);
+// The clock ticks between fetches (see clockText). It stops once the last reading is 15 s old:
+// a bridge that stopped answering should not show a clock that looks alive.
+setInterval(()=>{const c=$('#bridge_clock');if(c&&Date.now()-sAt<15000)c.textContent=clockText()},1000);
+</script></body></html>
+)HTML";
+
+}  // namespace heliograph::web
