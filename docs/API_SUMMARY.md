@@ -215,9 +215,9 @@ heliograph_build_info                       Gauge - Version info (labels: versio
 ## 7. Home Assistant Package
 
 File nella directory `ha_package/` e `integrations/homeassistant/`:
-- [`afore_sensors.yaml`](integrations/homeassistant/afore_sensors.yaml) — Entities sensori Modbus
-- [`automations.yaml`](integrations/homeassistant/automations.yaml) — Automations HA
-- [`lovelace_dashboard.yaml`](integrations/homeassistant/lovelace_dashboard.yaml) — Dashboard Lovelace
+- `integrations/homeassistant/afore_sensors.yaml` — Entities sensori Modbus
+- `integrations/homeassistant/automations.yaml` — Automations HA
+- `integrations/homeassistant/lovelace_dashboard.yaml` — Dashboard Lovelace
 
 ---
 
@@ -261,12 +261,12 @@ File nella directory `ha_package/` e `integrations/homeassistant/`:
 
 | Documento | Contenuto |
 |---|---|
-| [`docs/rest-api.md`](docs/rest-api.md) | Spec completa REST API |
-| [`docs/mqtt.md`](docs/mqtt.md) | Design MQTT + HA Discovery |
-| [`docs/prometheus.md`](docs/prometheus.md) | Metriche Prometheus |
-| [`docs/architecture.md`](docs/architecture.md) | Layering, data flow, task model |
-| [`docs/security.md`](docs/security.md) | Read-only guard, write capabilities |
-| [`docs/modbus-register-map.md`](docs/modbus-register-map.md) | Registri Modbus |
-| [`docs/sunspec.md`](docs/sunspec.md) | SunSpec protocol |
-| [`docs/sungrow-sh-protocol.md`](docs/sungrow-sh-protocol.md) | SunGrow SH protocol |
-| [`docs/eversolar-protocol.md`](docs/eversolar-protocol.md) | EverSolar/Zeversolar protocol |
+| [`docs/rest-api.md`](rest-api.md) | Spec completa REST API |
+| [`docs/mqtt.md`](mqtt.md) | Design MQTT + HA Discovery |
+| [`docs/prometheus.md`](prometheus.md) | Metriche Prometheus |
+| [`docs/architecture.md`](architecture.md) | Layering, data flow, task model |
+| [`docs/security.md`](security.md) | Read-only guard, write capabilities |
+| [`docs/modbus-register-map.md`](modbus-register-map.md) | Registri Modbus |
+| [`docs/sunspec.md`](sunspec.md) | SunSpec protocol |
+| [`docs/sungrow-sh-protocol.md`](sungrow-sh-protocol.md) | SunGrow SH protocol |
+| [`docs/eversolar-protocol.md`](eversolar-protocol.md) | EverSolar/Zeversolar protocol |

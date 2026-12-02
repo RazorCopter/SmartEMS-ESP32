@@ -66,7 +66,7 @@ Qualified against native test harnesses (`test_mqtt`, `test_afore_telemetry`):
 
 ## 5. Offline CI Verification Gates
 
-Execution of [`tools/run_ci_offline.sh`](tools/run_ci_offline.sh:1) inside reproducible container `afore-m3b-dev:latest`:
+Execution of `tools/run_ci_offline.sh:1` inside reproducible container `afore-m3b-dev:latest`:
 
 | Gate | Description | Command / Check | Result |
 |---|---|---|---|
@@ -88,7 +88,7 @@ Execution of [`tools/run_ci_offline.sh`](tools/run_ci_offline.sh:1) inside repro
 Clean rebuild of the ESP32-S3 target (`env:waveshare-afore-shadow`):
 
 ```text
-PLATFORM: Espressif 32 (55.3.312) > Espressif ESP32-S3-DevKitC-1-N8 (8 MB QD, No PSRAM)
+PLATFORM: Espressif 32 (55.03.312) > Espressif ESP32-S3-DevKitC-1-N8 (8 MB QD, No PSRAM)
 HARDWARE: ESP32S3 240MHz, 320KB RAM, 16MB Flash
 FRAMEWORK: arduino-esp32 @ 3.3.12, libs @ 5.5.5+sha.b774170ff46
 ```
@@ -102,7 +102,7 @@ FRAMEWORK: arduino-esp32 @ 3.3.12, libs @ 5.5.5+sha.b774170ff46
 
 ## 7. Release Artifacts & SHA-256 Checksums
 
-The release directory [`dist/`](dist/) contains the full binary package ready for flashing:
+The release directory `dist/` contains the full binary package ready for flashing:
 
 ```text
 a8556684195dc33e6a574b578ff01906b7e05010bb440410c4dc8335273a686b  afore-shadow-v1.0.0-waveshare-afore-shadow-factory.bin

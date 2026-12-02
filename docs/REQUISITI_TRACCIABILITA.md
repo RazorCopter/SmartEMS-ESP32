@@ -2,7 +2,7 @@
 
 **Data:** 2026-11-10  
 **Milestone:** M1  
-**Riferimento:** [`Doc/PIANO_Afore_Autonomous_EMS_V4.md`](../../Doc/PIANO_Afore_Autonomous_EMS_V4.md) sezione 2
+**Riferimento:** `Doc/PIANO_Afore_Autonomous_EMS_V4.md` sezione 2
 
 ---
 

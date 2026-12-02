@@ -98,7 +98,7 @@ Tutte le componenti sono state verificate al **100% in modalità offline**, senz
 3. [`test/test_target_aware_ems/test_main.cpp`](../test/test_target_aware_ems/test_main.cpp): Implementati scenari per audit parametri approvati, finestre 15:30/20m/60m e validazione dati non convertiti a zero (17 scenari totali).
 4. [`docs/M4_REQUIREMENTS_AUDIT.md`](M4_REQUIREMENTS_AUDIT.md): Matrice tracciabilità 1:1 per tutti i 59 requisiti e chiarimento 13:00.
 5. [`docs/AFORE_REGISTER_PROVENANCE.md`](AFORE_REGISTER_PROVENANCE.md): Riconciliazione 27% vs 80%, riclassificazione `0x07D2` in `PROVISIONAL_FIXTURE_VERIFIED`.
-6. [`docs/GAP_ASSESSMENT.md`](GAP_ASSESSMENT.md) & [`docs/PHASE0_PROGRESS_REPORT.md`](PHASE0_PROGRESS_REPORT.md): Allineamento della classificazione provvisoria dei registri.
+6. [`docs/GAP_ASSESSMENT.md`](GAP_ASSESSMENT.md) & `docs/PHASE0_PROGRESS_REPORT.md`: Allineamento della classificazione provvisoria dei registri.
 7. [`docs/M5_HA_DATA_AUDIT.md`](M5_HA_DATA_AUDIT.md): Stato audit esportazioni HA reali e validazione fixture M5.
 8. [`scripts/verify_arm64.sh`](../scripts/verify_arm64.sh): Script di validazione nativa su Raspberry Pi target.
 9. [`docs/ARM64_PORTABILITY_ASSESSMENT.md`](ARM64_PORTABILITY_ASSESSMENT.md): Documento di conformità e portabilità ARM64.

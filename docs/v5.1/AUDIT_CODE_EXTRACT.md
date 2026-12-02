@@ -826,7 +826,7 @@ private:
     }
     if (!healthy) {
       fullHoldAccumMs_ = 0;
-      const auto stale = [&](const Sample &sample) {
+      const auto stale = `[&](const Sample &sample)` {
         return sample.status == Quality::Valid &&
                now - sample.stamp > uint32_t(p.staleMs);
       };

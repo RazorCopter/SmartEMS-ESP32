@@ -9,4 +9,4 @@ Il broker usa il prefisso Discovery `homeassistant` e la base `afore/afore-ems/v
 I comandi HA pubblicano su `ems/command`. Le risposte arrivano su `ems/ack` con revisione, strategia richiesta, strategia configurata e strategia effettiva al momento dell'ACK. La decisione successiva conferma la strategia realmente eseguita in simulazione. Il toggle AUX1 invia auto-spegnimento a 30 secondi, e lo stato MQTT riporta la posizione comandata. Il firmware non dispone di feedback fisico dei contatti.
 
 - [Inventario Discovery](ENTITA_DISCOVERY.md)
-- [Report di collaudo](../MISSION_6.md)
+- Report di collaudo (`MISSION_6.md`)

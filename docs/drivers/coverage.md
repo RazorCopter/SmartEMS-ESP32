@@ -14,7 +14,7 @@ driver must not promote a map nobody has confirmed.
 
 | Profile | Vendor | Status | AC W | AC V | AC A | Hz | PV W | PV1 V/A | PV2 V/A | E day | E tot | Temp | Bat % | Bat W | Bat V | Bat °C | Load W |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `afore_af5k_sl` | Afore | experimental | ✔ | ✔ | · | ✔ | ✔ | ✔ | ✔ | · | · | ✔ | ✔ | ✔ | ✔ | · | · |
+| `afore_af5k_sl` | Afore | experimental | ✔ | ✔ | · | ✔ | ✔ | ✔ | ✔ | · | · | ✔ | ✔ | ✔ | ✔ | ✔ | · |
 | `deye_sg0x_lp3` | Deye | experimental | ✔ | ✔ | ✔ | ✔ | · | ✔ | ✔ | ✔ | ✔ | ✔ | ✔ | ✔ | ✔ | ✔ | ✔ |
 | `deye_sg0x_lp3_dual` | Deye | experimental | ✔ | ✔ | ✔ | ✔ | · | ✔ | ✔ | ✔ | ✔ | ✔ | ✔ | ✔ | ✔ | ✔ | ✔ |
 | `deye_sun_xk_sg` | Deye | experimental | ✔ | ✔ | ✔ | · | · | ✔ | ✔ | ✔ | ✔ | · | ✔ | · | ✔ | ✔ | · |

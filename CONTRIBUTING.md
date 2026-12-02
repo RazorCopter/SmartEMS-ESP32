@@ -15,7 +15,7 @@ The most valuable contribution, and for Modbus devices usually **no C++ is neede
 a TOML file in `profiles/` describes the register map, and the build generates the
 rest. The whole process — how to research a register map, how to write and validate
 the file, how support levels work — is in
-[docs/adding-a-device.md](docs/adding-a-device.md).
+`docs/adding-a-device.md`.
 
 Access to real hardware matters more than anything else. A profile transcribed from
 a PDF starts as Experimental; it is promoted only after someone confirms the values
