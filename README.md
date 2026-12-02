@@ -16,6 +16,14 @@
 
 ---
 
+## 📸 Onboard Web UI
+
+<p align="center">
+  <img src="docs/images/esp32-web-ui.jpg" alt="SmartEMS-ESP32 — Onboard Web UI (v5.2.7-live-ESP32)" width="100%" />
+</p>
+
+---
+
 ## ✨ Highlights
 
 | Capability | Details |
