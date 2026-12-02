@@ -68,6 +68,52 @@ stateDiagram-v2
 
 ---
 
+## 🎛️ EMS Operating Modes & Setup Guide
+
+SmartEMS separates **authority** (`SHADOW` vs `LIVE`) from the **energy strategy** (`strategy`) and the **predictive seasonal layer** (`predictive`, `auto_season`).
+
+### 1. Authority Modes (`operating_mode`)
+
+| Mode | Behavior | When to Use |
+| :--- | :--- | :--- |
+| **`SHADOW`** | **Read-only / Simulation.** Zero Modbus writes (`modbus_write_count = 0`); inverter remains in native Self-Use while the ESP32 computes and logs simulated decisions. | Initial commissioning, wiring/telemetry checks, or safe fallback. |
+| **`LIVE`** | **Active Control (`LIVE_ACTIVE`).** Writes real power setpoints (`FC10`) or delegates cleanly to native Self-Use (`0x09C4 = 0`). Protected by `LIVE_FAILSAFE_HOLD` (45 s auto-recovery) and `LIVE_FAULT_LATCHED` circuit breaker. | Normal 24/7 autonomous operation (persisted in NVS). |
+
+### 2. Core Energy Strategies (`strategy`)
+
+| Strategy | ID | Behavior & Sub-Modes |
+| :--- | :---: | :--- |
+| **Self-Use (Native Delegated)** | `0` (`delegate_native_self_use = 1`) | Covers house loads with PV + battery to keep grid near `0 W`. When `SOC ≥ effective_soc_min + hysteresis`, delegates to the inverter's native Self-Use loop (`0x09C4 = 0`) to minimize Modbus/EEPROM wear. |
+| **Self-Use (External ExtEMS)** | `0` (`delegate_native_self_use = 0`) | Active 1 Hz closed-loop regulation via `ExtEMS` (`0x09C4 = 5`), enforcing `deadband`, `ramp`, and `effective_soc_min` directly from the ESP32. |
+| **Charge First — Surplus Only** | `1` (`surplus_only = 1`) | **Recommended for Winter LFP balancing.** House loads are served first by PV; only excess PV charges the battery up to `soc_target` (100%) without drawing from the grid (`grid_charge = 0`). |
+| **Charge First — All PV** | `1` (`surplus_only = 0`) | Directs 100% of PV production into the battery until `soc_target`; house loads draw from the grid in the meantime. |
+| **Target SOC** | `4` | Schedules battery charging to reach `soc_target` by `deadline_minute` (e.g. `15:30`), optionally aided by `grid_charge = 1`. |
+| **Maintenance (LFP Balancing)** | `5` | One-shot cell-balancing cycle to `maintenance_soc` (e.g. 90–100%) with `full_hold_s` top-balancing hold, then automatically returns to the fallback strategy. |
+| **Native Inverter / Safe Mode** | `2` / `3` | `2`: Pass-through to native inverter control (ESP32 observes only). `3`: Precautionary `0 W` hold. |
+
+### 3. Predictive & Seasonal Layer (`predictive = 1`, `auto_season = 1`)
+
+- **Spring / Summer (`winter_end` → `winter_start`):**
+  - Uses `summer_soc_min` (default `10%`).
+  - Modulates charge current (`recommended_charge_a`) using Home Assistant `forecast_solar` + `forecast_ratio` to reach `soc_target` smoothly before `deadline_minute` (`anticipation_min` buffer), reducing midday clipping and battery heat.
+- **Autumn / Winter (`winter_start` → `winter_end`):**
+  - Uses `winter_soc_min` (default `20%`) to preserve backup reserve.
+  - Enables **`low_sun_mode`** when remaining solar forecast falls below `low_sun_kwh` (default `8 kWh`).
+  - Enables **Fog Protection** (`fog_protection = 1`, using HA `weather` spread/radiation) to temporarily raise `effective_soc_min` during persistent fog/low-irradiance mornings.
+
+### 4. Recommended Setup Profiles
+
+- **Balanced Winter LFP Setup (High Self-Consumption + Periodic 100% Calibration):**
+  - `operating_mode = LIVE`, `strategy = 1` (`CHARGE_FIRST`), `surplus_only = 1` (*Surplus Only*), `grid_charge = 0`
+  - `delegate_native_self_use = 1`, `predictive = 1`, `auto_season = 1`
+  - `summer_soc_min = 10%`, `winter_soc_min = 20%`, `soc_target = 100%`, `low_sun_kwh = 8`
+  - *Why it works:* During low-sun days it prioritizes Self-Use when loads exceed PV, and uses PV surplus to reach 100% every 1–2 sunny days to keep LFP cells balanced without wasting energy on grid round-trips.
+- **Pure Self-Consumption Setup (Maximum Daily Cycling):**
+  - `operating_mode = LIVE`, `strategy = 0` (`SELF_USE`), `delegate_native_self_use = 1`, `predictive = 1`
+  - Trigger `MAINTENANCE` (`strategy = 5`) every 5–7 days in winter to recalibrate BMS SOC at 100%.
+
+---
+
 ## 🔌 Hardware Target
 
 | Component | Specification |
