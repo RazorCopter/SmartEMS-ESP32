@@ -879,7 +879,8 @@ private:
     if (finalUpper > *d.upper)
       d.upper = finalUpper;
     d.finalWatts = std::clamp(selected, *d.lower, *d.upper);
-    if (!keepCustomReason && selected != *d.finalWatts &&
+    if (!keepCustomReason && d.strategy != Strategy::SelfUse &&
+        selected != *d.finalWatts &&
         d.safetyReason == std::string_view("NONE"))
       d.safetyReason = "POWER_LIMIT";
 

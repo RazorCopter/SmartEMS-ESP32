@@ -61,6 +61,7 @@ TrainerResponse response;
 unsigned sampleSeconds = 2;
 uint32_t started = 0, lastWrite = 0, confirmedCount = 0, lastTrace = 0;
 std::optional<uint32_t> lastModeSwitch;
+std::optional<uint32_t> powerLimitSince;
 unsigned dailyModeSwitches = 0, accountedModeWrites = 0;
 int switchDay = -1;
 bool budgetLoaded = false;
@@ -575,17 +576,26 @@ void serviceLiveTrial(AforeReader& reader, Decision decision, uint32_t now, bool
         decision.strategy != Strategy::Safe && decision.strategy != Strategy::Native;
     const auto socNow = reader.state().soc.usable(now);
     const bool floorBreach = socNow && *socNow <= decision.effectiveFloor + 1;
+    const std::string_view safetyView(decision.safetyReason);
+    const bool isPowerLimitOnly = safetyView == "POWER_LIMIT";
+    if (executor->nativeDelegated() && isPowerLimitOnly) {
+        if (!powerLimitSince) powerLimitSince = now;
+    } else {
+        powerLimitSince.reset();
+    }
+    const bool sustainedPowerLimit = isPowerLimitOnly && powerLimitSince && (now - *powerLimitSince >= 10000);
+    const bool hardSafetyActive = safetyView != "NONE" && !isPowerLimitOnly;
     const bool canDelegateNative = !trainer && trialPolicy.delegateNativeSelfUse == 1 &&
         nativeMode == 0 && decision.strategy == Strategy::SelfUse &&
         trialPolicy.gridTarget == 0 &&
-        std::string_view(decision.safetyReason) == "NONE" &&
+        safetyView == "NONE" &&
         socNow && *socNow >= decision.effectiveFloor + std::max(trialPolicy.hysteresis, 3);
     const bool mustResumeExternal = !canDelegateNative &&
         (trainer || !socNow || floorBreach ||
          decision.strategy != Strategy::SelfUse ||
          trialPolicy.delegateNativeSelfUse == 0 ||
          trialPolicy.gridTarget != 0 ||
-         std::string_view(decision.safetyReason) != "NONE");
+         hardSafetyActive || sustainedPowerLimit);
 
     // In permanent LIVE mode, telemetry/bus loss enters LIVE_FAILSAFE_HOLD instead of permanent SHADOW
     if (!trainer && (!healthy || reader.state().readHalted || (!usable && !floorBreach))) {
@@ -621,7 +631,12 @@ void serviceLiveTrial(AforeReader& reader, Decision decision, uint32_t now, bool
             return;
         }
         accountModeWrites(now);
-        recordLog("LIVE_NATIVE_RESUMED_EXTERNAL");
+        powerLimitSince.reset();
+        char resumeLine[128]{};
+        snprintf(resumeLine, sizeof(resumeLine),
+                 "LIVE_NATIVE_RESUMED_EXTERNAL strategy=%s safety=%s floor_breach=%d",
+                 strategyName(decision.strategy), decision.safetyReason, floorBreach ? 1 : 0);
+        recordLog(resumeLine);
         if (!usable && floorBreach) {
             decision.strategy = Strategy::SelfUse;
             decision.lower = 0;
