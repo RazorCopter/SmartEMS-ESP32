@@ -3,16 +3,20 @@
 
 import argparse
 import json
-from pathlib import Path
 import time
+from pathlib import Path
 from urllib.request import Request, urlopen
 
 from deploy_and_verify_m9b import HOST, get_auth_header
 
 
-def collect(output: Path, host: str, seconds: int, segment_bytes: int, segments: int) -> None:
+def collect(
+    output: Path, host: str, seconds: int, segment_bytes: int, segments: int
+) -> None:
     output.mkdir()
-    request = Request(f"http://{host}/api/v1/logs", headers={"Authorization": get_auth_header()})
+    request = Request(
+        f"http://{host}/api/v1/logs", headers={"Authorization": get_auth_header()}
+    )
     health = Request(f"http://{host}/api/v1/health", headers=request.headers)
     deadline = time.monotonic() + seconds
     last_seq = 0
@@ -75,9 +79,15 @@ def main() -> None:
     parser.add_argument("--segment-mib", type=int, default=32)
     parser.add_argument("--segments", type=int, default=4)
     args = parser.parse_args()
-    if not (1 <= args.seconds <= 172800 and 1 <= args.segment_mib <= 64 and 1 <= args.segments <= 8):
-        parser.error("Seconds 1–172800, segment MiB 1–64, segments 1–8")
-    collect(args.output, args.host, args.seconds, args.segment_mib * 1024**2, args.segments)
+    if not (
+        1 <= args.seconds <= 172800
+        and 1 <= args.segment_mib <= 64
+        and 1 <= args.segments <= 8
+    ):
+        parser.error("Seconds 1-172800, segment MiB 1-64, segments 1-8")
+    collect(
+        args.output, args.host, args.seconds, args.segment_mib * 1024**2, args.segments
+    )
 
 
 if __name__ == "__main__":

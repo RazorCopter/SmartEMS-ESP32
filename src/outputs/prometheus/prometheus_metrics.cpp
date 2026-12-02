@@ -187,6 +187,8 @@ constexpr GaugeSpec kInverterGauges[] = {
     // not have to exclude the battery's.
     {measurement_id::kBatterySoc, "heliograph_battery_state_of_charge_percent",
      "Battery state of charge"},
+    {measurement_id::kBatterySoh, "heliograph_battery_state_of_health_percent",
+     "Battery state of health"},
     {measurement_id::kBatteryPower, "heliograph_battery_power_watts",
      "Battery power, positive charging and negative discharging"},
     {measurement_id::kBatteryChargePower, "heliograph_battery_charge_power_watts",

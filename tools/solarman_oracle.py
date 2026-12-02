@@ -419,11 +419,15 @@ def decode_fixture(fixture_path: Path) -> dict[str, Any]:
         end = start + block["count"]
         # Ensure 0x09C4 (2500), 0x0A08 (2568), 0x0A09 (2569), 0x0BC1 (3009) not inside polled blocks
         for excluded_addr, spec in REGISTER_MAP.items():
-            if spec.provenance in (
-                ProvenanceState.DOCUMENTED_CONTROL_EXCLUDED,
-                ProvenanceState.CONFIGURATION_EXCLUDED,
-                ProvenanceState.DOCUMENTED_CONFLICTED,
-            ) and start <= excluded_addr < end:
+            if (
+                spec.provenance
+                in (
+                    ProvenanceState.DOCUMENTED_CONTROL_EXCLUDED,
+                    ProvenanceState.CONFIGURATION_EXCLUDED,
+                    ProvenanceState.DOCUMENTED_CONFLICTED,
+                )
+                and start <= excluded_addr < end
+            ):
                 results["validations"].append(
                     {
                         "check": f"Safety boundary: {spec.name} (0x{excluded_addr:04X}) quarantine",
@@ -450,9 +454,7 @@ def print_provenance_matrix() -> None:
     print(
         "| Hex Addr | Dec Addr | Name | Type | Scale | Unit | Formal State | Description |"
     )
-    print(
-        "|---|---|---|---|---|---|---|---|"
-    )
+    print("|---|---|---|---|---|---|---|---|")
     for addr, spec in sorted(REGISTER_MAP.items()):
         print(
             f"| `0x{addr:04X}` | {addr:4d} | `{spec.name}` | {spec.dtype} | {spec.scale} | {spec.unit} | **`{spec.provenance}`** | {spec.description} |"
@@ -570,13 +572,9 @@ def main() -> int:
     if args.json:
         print(json.dumps(results, indent=2))
     else:
-        print(
-            "======================================================================"
-        )
+        print("======================================================================")
         print(" Afore AF5K-SL Solarman & Modbus RTU Oracle Validation (Offline)")
-        print(
-            "======================================================================"
-        )
+        print("======================================================================")
         print(f"Fixture: {args.fixture}")
         print(f"Description: {results['description']}\n")
 
@@ -592,9 +590,7 @@ def main() -> int:
             print(f"  {status_tag:<8} {v['check']}")
             print(f"           Details: {v['details']}")
 
-        print(
-            "======================================================================"
-        )
+        print("======================================================================")
         if results["passed"]:
             print("[PASS] All offline oracle validation gates passed cleanly.")
         else:

@@ -40,6 +40,7 @@ $ python3 tools/gen_profiles.py --list-measurements
 | `inverter.temperature` | °C | Inverter internal temperature |
 | `inverter.operating_hours` | h | Total operating hours |
 | `battery.soc` | % | Battery state of charge |
+| `battery.soh` | % | Battery state of health |
 | `battery.power` | W | Battery power — **positive = charging, negative = discharging** (SunSpec convention; see below) |
 | `battery.voltage` | V | Battery terminal voltage |
 | `battery.current` | A | Battery current |

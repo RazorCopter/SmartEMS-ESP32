@@ -411,6 +411,7 @@ const MEAS=[
   ['energy.today','Today','H',2],
   ['energy.total','Total','H',1],
   ['battery.soc','State of charge','H',0],
+  ['battery.soh','State of health','H',0],
   ['ac.phase_l1.voltage','Voltage L1','AC',1],
   ['ac.phase_l2.voltage','Voltage L2','AC',1],
   ['ac.phase_l3.voltage','Voltage L3','AC',1],

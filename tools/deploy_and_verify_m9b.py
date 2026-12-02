@@ -2,6 +2,7 @@
 """
 Mission 9B: OTA upload, bootstrap monitoring, probation verification and disposition live check.
 """
+
 import base64
 import hashlib
 import json
@@ -11,23 +12,39 @@ import sys
 import time
 import urllib.error
 import urllib.request
+
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 
 BASE_DIR = pathlib.Path(__file__).resolve().parent.parent
 HOST = "10.0.0.110"
 FIRMWARE_BIN = BASE_DIR / ".pio" / "build" / "waveshare-1ch-v51" / "firmware.bin"
-KEY_PATH = pathlib.Path(os.environ["LOCALAPPDATA"]) / "AforeEMS" / "v51-prototype" / "ota-signing-key.pem"
-PASS_PATH = pathlib.Path(os.environ["LOCALAPPDATA"]) / "AforeEMS" / "v51-prototype" / "management-password.txt"
+KEY_PATH = (
+    pathlib.Path(os.environ["LOCALAPPDATA"])
+    / "AforeEMS"
+    / "v51-prototype"
+    / "ota-signing-key.pem"
+)
+PASS_PATH = (
+    pathlib.Path(os.environ["LOCALAPPDATA"])
+    / "AforeEMS"
+    / "v51-prototype"
+    / "management-password.txt"
+)
+
 
 def get_auth_header():
     pw = PASS_PATH.read_text(encoding="utf-8").strip()
     return "Basic " + base64.b64encode(f"admin:{pw}".encode()).decode()
 
+
 def http_get(endpoint):
-    req = urllib.request.Request(f"http://{HOST}/api/v1/{endpoint}", headers={"Authorization": get_auth_header()})
+    req = urllib.request.Request(
+        f"http://{HOST}/api/v1/{endpoint}", headers={"Authorization": get_auth_header()}
+    )
     with urllib.request.urlopen(req, timeout=5) as resp:
         return json.load(resp)
+
 
 def main():
     print(f"--- Starting Mission 9B OTA Deployment to {HOST} ---")
@@ -42,8 +59,10 @@ def main():
     print(f"Signature generated ({len(sig)} bytes DER)")
 
     before_health = http_get("health")
-    before_sys = http_get("system")
-    print(f"Pre-OTA health: slot={before_health.get('ota_slot')}, state={before_health.get('ota_state')}, fw={before_health.get('firmware')}")
+    http_get("system")
+    print(
+        f"Pre-OTA health: slot={before_health.get('ota_slot')}, state={before_health.get('ota_state')}, fw={before_health.get('firmware')}"
+    )
 
     upload_headers = {
         "Authorization": get_auth_header(),
@@ -53,7 +72,9 @@ def main():
     }
 
     print("Uploading firmware via /api/v1/ota ...")
-    req = urllib.request.Request(f"http://{HOST}/api/v1/ota", data=image, headers=upload_headers)
+    req = urllib.request.Request(
+        f"http://{HOST}/api/v1/ota", data=image, headers=upload_headers
+    )
     with urllib.request.urlopen(req, timeout=140) as resp:
         res = json.load(resp)
         print("Upload response:", res)
@@ -75,7 +96,9 @@ def main():
             min_app_stack = h.get("min_application_stack_free_b", "N/A")
             min_stack = h.get("min_task_stack_free_b")
             min_task = h.get("min_task_stack_name")
-            print(f"[{elapsed:5.1f}s] slot={slot} state={state} min_app_stack={min_app_stack} min_stack={min_stack}({min_task}) uptime={h.get('uptime_ms')}ms")
+            print(
+                f"[{elapsed:5.1f}s] slot={slot} state={state} min_app_stack={min_app_stack} min_stack={min_stack}({min_task}) uptime={h.get('uptime_ms')}ms"
+            )
 
             if slot != before_health.get("ota_slot"):
                 new_slot_booted = True
@@ -85,17 +108,21 @@ def main():
                     print("--> Firmware reached VALID state!")
                     post_boot_samples.append(h)
                     break
-        except (OSError, urllib.error.URLError) as e:
+        except (OSError, urllib.error.URLError):
             elapsed = time.time() - t_start
             # Device offline/rebooting
 
     if not saw_pending:
-        print("WARNING: Did not observe pending_verify state during polling (might have confirmed or transitioned quickly)")
+        print(
+            "WARNING: Did not observe pending_verify state during polling (might have confirmed or transitioned quickly)"
+        )
     else:
         print("SUCCESS: Observed pending_verify state during probation window")
 
     if not new_slot_booted or not post_boot_samples:
-        sys.exit("FAILED: Firmware did not boot in the new OTA slot and reach VALID state within 180s!")
+        sys.exit(
+            "FAILED: Firmware did not boot in the new OTA slot and reach VALID state within 180s!"
+        )
 
     print("\n--- Verifying Detailed Diagnostics & Shadow Disposition ---")
     sys_info = http_get("system")
@@ -110,7 +137,9 @@ def main():
             break
         time.sleep(1.0)
 
-    print("\nPost-OTA Health (includes tasks array, min_application_stack, and mqtt_reconnect_count):")
+    print(
+        "\nPost-OTA Health (includes tasks array, min_application_stack, and mqtt_reconnect_count):"
+    )
     print(json.dumps(health_info, indent=2))
 
     print("\nShadow Decision:")
@@ -128,10 +157,16 @@ def main():
     if not isinstance(health_info.get("tasks"), list) or len(health_info["tasks"]) == 0:
         errors.append("Missing or empty tasks diagnostics list")
     if (health_info.get("min_application_stack_free_b") or 0) < 1024:
-        errors.append(f"Application stack < 1024 B: {health_info.get('min_application_stack_free_b')} ({health_info.get('min_application_stack_name')})")
+        errors.append(
+            f"Application stack < 1024 B: {health_info.get('min_application_stack_free_b')} ({health_info.get('min_application_stack_name')})"
+        )
     if "mqtt_reconnect_count" not in health_info:
         errors.append("Missing mqtt_reconnect_count")
-    if health_info.get("aux1") != "OFF" or health_info.get("executed") is not False or health_info.get("modbus_write_count") != 0:
+    if (
+        health_info.get("aux1") != "OFF"
+        or health_info.get("executed") is not False
+        or health_info.get("modbus_write_count") != 0
+    ):
         errors.append("SHADOW safety invariant violation in health")
     if not isinstance(shadow_dec, dict):
         errors.append("No MEASURED shadow decision received within 20s after VALID")
@@ -139,7 +174,11 @@ def main():
         disp = shadow_dec.get("disposition")
         if not disp or disp in ("NONE", "NOT_EVALUATED"):
             errors.append(f"Invalid shadow decision disposition: {disp}")
-        if shadow_dec.get("executed") is not False or shadow_dec.get("modbus_write_count") != 0 or shadow_dec.get("aux1") != "OFF":
+        if (
+            shadow_dec.get("executed") is not False
+            or shadow_dec.get("modbus_write_count") != 0
+            or shadow_dec.get("aux1") != "OFF"
+        ):
             errors.append("SHADOW safety invariant violation in shadow decision")
 
     # Save evidence files
@@ -160,6 +199,7 @@ def main():
         sys.exit(1)
 
     print("\nVerification completed successfully.")
+
 
 if __name__ == "__main__":
     main()

@@ -146,6 +146,7 @@ inline constexpr const char* kOperatingHours = "inverter.operating_hours";
 // Sign convention for battery.power: positive = charging, negative = discharging (the SunSpec
 // convention); a driver that reads separate charge/discharge rails combines them into this.
 inline constexpr const char* kBatterySoc          = "battery.soc";
+inline constexpr const char* kBatterySoh          = "battery.soh";
 inline constexpr const char* kBatteryPower        = "battery.power";
 inline constexpr const char* kBatteryVoltage      = "battery.voltage";
 inline constexpr const char* kBatteryCurrent      = "battery.current";
@@ -251,7 +252,7 @@ inline constexpr const char* kAll[] = {
     kDcMppt4Voltage, kDcMppt4Current, kDcMppt4Power,
     kDcMppt5Voltage, kDcMppt5Current, kDcMppt5Power,
     kEnergyToday,    kEnergyTotal,
-    kTemperature,    kOperatingHours, kBatterySoc,     kBatteryPower,   kBatteryVoltage,
+    kTemperature,    kOperatingHours, kBatterySoc,     kBatterySoh,     kBatteryPower,   kBatteryVoltage,
     kBatteryCurrent, kBatteryTemperature, kBatteryEnergyCharged, kBatteryEnergyDischarged,
     kBatteryChargePower, kBatteryDischargePower,
     kBatteryPort1Soc, kBatteryPort1Power, kBatteryPort1Voltage, kBatteryPort1Current,

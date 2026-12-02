@@ -97,7 +97,9 @@ def check_prometheus_gauges(root: pathlib.Path, declared: set[str]) -> int:
     can be cleared, and no driver reports them as a reading.
     """
     wanted = {c for c in declared if not c.startswith("kActivePowerLimit")}
-    metrics = (root / "src/outputs/prometheus/prometheus_metrics.cpp").read_text(encoding="utf-8")
+    metrics = (root / "src/outputs/prometheus/prometheus_metrics.cpp").read_text(
+        encoding="utf-8"
+    )
     table = re.search(r"kInverterGauges\[\] = \{(.*?)\n\};", metrics, re.DOTALL)
     if not table:
         print("FAIL: the Prometheus gauge table was not found")

@@ -3,7 +3,6 @@
 """Shoots desktop and mobile screenshots of the Setup / Provisioning portal and Dashboard tabs."""
 
 import http.server
-import json
 import pathlib
 import socketserver
 import subprocess
@@ -15,6 +14,7 @@ import build_web
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = ROOT / "docs" / "images"
+
 
 class SetupHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -32,6 +32,7 @@ class SetupHandler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, format, *args):
         pass
+
 
 def shoot(chrome, url, target, width, height):
     subprocess.run(
@@ -51,6 +52,7 @@ def shoot(chrome, url, target, width, height):
         check=False,
     )
     return target.stat().st_size if target.exists() else 0
+
 
 def main():
     chrome = build_web.find_chrome()
@@ -78,6 +80,7 @@ def main():
 
     print("Screenshots generation successful.")
     return 0
+
 
 if __name__ == "__main__":
     sys.exit(main())

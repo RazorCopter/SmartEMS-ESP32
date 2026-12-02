@@ -5,7 +5,7 @@ import argparse
 import base64
 import json
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.request import Request, urlopen
 
@@ -25,7 +25,7 @@ def main():
     interval = 2
     with args.output.open("x", encoding="utf-8") as output:
         while time.monotonic() < deadline:
-            sample = {"captured_at": datetime.now(timezone.utc).isoformat()}
+            sample = {"captured_at": datetime.now(UTC).isoformat()}
             for route in routes:
                 request = Request(
                     f"http://{args.host}/api/v1/{route}",

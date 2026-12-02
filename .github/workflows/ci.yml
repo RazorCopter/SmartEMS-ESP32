@@ -19,6 +19,8 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
   pull_request:
 
 # Cancel superseded PR runs, never a main-branch run. head_ref is set only on pull_request

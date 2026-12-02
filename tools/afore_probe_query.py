@@ -28,7 +28,7 @@ import struct
 import sys
 import time
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any
 
 
 # CRC-16 Modbus table / computation
@@ -44,22 +44,34 @@ def crc16_modbus(data: bytes) -> int:
     return crc
 
 
-def build_read_frame(slave_id: int, function_code: int, start_addr: int, quantity: int) -> bytes:
+def build_read_frame(
+    slave_id: int, function_code: int, start_addr: int, quantity: int
+) -> bytes:
     payload = struct.pack(">BBHH", slave_id, function_code, start_addr, quantity)
     crc = crc16_modbus(payload)
     return payload + struct.pack("<H", crc)
 
 
-def verify_response_frame(frame: bytes, expected_slave: int, expected_fc: int, expected_bytes: int) -> tuple[bool, str, bytes]:
+def verify_response_frame(
+    frame: bytes, expected_slave: int, expected_fc: int, expected_bytes: int
+) -> tuple[bool, str, bytes]:
     if len(frame) < 5:
         return False, f"Frame too short: {len(frame)} bytes", b""
     expected_len = 3 + expected_bytes + 2
     if len(frame) != expected_len:
-        return False, f"Frame length mismatch: expected {expected_len}, got {len(frame)}", b""
+        return (
+            False,
+            f"Frame length mismatch: expected {expected_len}, got {len(frame)}",
+            b"",
+        )
     crc_calc = crc16_modbus(frame[:-2])
     crc_frame = struct.unpack("<H", frame[-2:])[0]
     if crc_calc != crc_frame:
-        return False, f"CRC mismatch: calculated 0x{crc_calc:04X}, frame 0x{crc_frame:04X}", b""
+        return (
+            False,
+            f"CRC mismatch: calculated 0x{crc_calc:04X}, frame 0x{crc_frame:04X}",
+            b"",
+        )
     slave, fc, byte_count = frame[0], frame[1], frame[2]
     if slave != expected_slave:
         return False, f"Slave ID mismatch: expected {expected_slave}, got {slave}", b""
@@ -67,9 +79,17 @@ def verify_response_frame(frame: bytes, expected_slave: int, expected_fc: int, e
         if fc == (expected_fc | 0x80):
             err_code = frame[2]
             return False, f"Modbus Exception 0x{err_code:02X} received from slave", b""
-        return False, f"Function code mismatch: expected 0x{expected_fc:02X}, got 0x{fc:02X}", b""
+        return (
+            False,
+            f"Function code mismatch: expected 0x{expected_fc:02X}, got 0x{fc:02X}",
+            b"",
+        )
     if byte_count != expected_bytes:
-        return False, f"Byte count mismatch: expected {expected_bytes}, got {byte_count}", b""
+        return (
+            False,
+            f"Byte count mismatch: expected {expected_bytes}, got {byte_count}",
+            b"",
+        )
     return True, "OK", frame[3:-2]
 
 
@@ -85,17 +105,23 @@ class TargetRegister:
 
 TARGET_REGISTERS = [
     TargetRegister(0x07D2, "battery.soc", "%", 1.0, False, "Battery State of Charge"),
-    TargetRegister(0x07D8, "battery.power", "W", 1.0, True, "Battery Charge/Discharge Power"),
-    TargetRegister(0x022A, "inverter.active_power", "W", 1.0, True, "Inverter Grid Active Power"),
-    TargetRegister(0x0212, "dc.pv_power", "W", 1.0, False, "Total PV DC Generation Power"),
+    TargetRegister(
+        0x07D8, "battery.power", "W", 1.0, True, "Battery Charge/Discharge Power"
+    ),
+    TargetRegister(
+        0x022A, "inverter.active_power", "W", 1.0, True, "Inverter Grid Active Power"
+    ),
+    TargetRegister(
+        0x0212, "dc.pv_power", "W", 1.0, False, "Total PV DC Generation Power"
+    ),
 ]
 
 # Simulated register values for offline testing
 SIMULATED_STORAGE: dict[int, int] = {
-    0x07D2: 80,       # 80 %
-    0x07D8: 1250,     # 1250 W (charging)
-    0x022A: 2400,     # 2400 W (exporting to grid / supplying load)
-    0x0212: 3800,     # 3800 W (PV DC total)
+    0x07D2: 80,  # 80 %
+    0x07D8: 1250,  # 1250 W (charging)
+    0x022A: 2400,  # 2400 W (exporting to grid / supplying load)
+    0x0212: 3800,  # 3800 W (PV DC total)
 }
 
 
@@ -126,18 +152,22 @@ class SimulatedModbusTransport:
 
 def run_probe_sequence(mode: str, slave_id: int, fc: int, gap_ms: int) -> int:
     print("=" * 65)
-    print(f"AFORE AF5K-SL ONE-SHOT PROBE QUERY (Milestone M7)")
+    print("AFORE AF5K-SL ONE-SHOT PROBE QUERY (Milestone M7)")
     print(f"Mode: {mode.upper()}")
     print(f"Target Slave ID: {slave_id} | Function Code: 0x{fc:02X}")
     print(f"Inter-frame gap: {gap_ms} ms | Retry count: 0")
     print("=" * 65)
 
     if mode == "hardware":
-        print("\n[FATAL] DIRECT HARDWARE PROBING IS FORBIDDEN BEFORE FORMAL GATE G1 APPROVAL.")
+        print(
+            "\n[FATAL] DIRECT HARDWARE PROBING IS FORBIDDEN BEFORE FORMAL GATE G1 APPROVAL."
+        )
         print("[FATAL] Operation halted under strict project boundary directives.\n")
         return 1
 
-    transport = SimulatedModbusTransport(SIMULATED_STORAGE) if mode == "simulator" else None
+    transport = (
+        SimulatedModbusTransport(SIMULATED_STORAGE) if mode == "simulator" else None
+    )
 
     consecutive_errors = 0
     results: dict[str, Any] = {}
@@ -149,7 +179,7 @@ def run_probe_sequence(mode: str, slave_id: int, fc: int, gap_ms: int) -> int:
         print(f"  Frame TX: {req_hex}")
 
         if mode == "dry-run":
-            print(f"  [DRY-RUN] Packet generated and verified. Transmission suppressed.")
+            print("  [DRY-RUN] Packet generated and verified. Transmission suppressed.")
             time.sleep(gap_ms / 1000.0)
             continue
 
@@ -163,23 +193,26 @@ def run_probe_sequence(mode: str, slave_id: int, fc: int, gap_ms: int) -> int:
                 print(f"  [ERROR] {msg}")
                 consecutive_errors += 1
                 if consecutive_errors >= 3:
-                    print("\n[SAFETY ABORT] 3 consecutive errors reached. Halting query sequence immediately.")
+                    print(
+                        "\n[SAFETY ABORT] 3 consecutive errors reached. Halting query sequence immediately."
+                    )
                     return 2
                 continue
             consecutive_errors = 0
             raw_u16 = struct.unpack(">H", data)[0]
-            if reg.is_signed:
-                raw_val = struct.unpack(">h", data)[0]
-            else:
-                raw_val = raw_u16
+            raw_val = struct.unpack(">h", data)[0] if reg.is_signed else raw_u16
             scaled_val = raw_val * reg.scale
             results[reg.name] = scaled_val
-            print(f"  Decoded: {scaled_val} {reg.unit} (Raw: 0x{raw_u16:04X} / {raw_val})")
+            print(
+                f"  Decoded: {scaled_val} {reg.unit} (Raw: 0x{raw_u16:04X} / {raw_val})"
+            )
         except Exception as exc:
             print(f"  [EXCEPTION] {exc}")
             consecutive_errors += 1
             if consecutive_errors >= 3:
-                print("\n[SAFETY ABORT] 3 consecutive errors reached. Halting query sequence immediately.")
+                print(
+                    "\n[SAFETY ABORT] 3 consecutive errors reached. Halting query sequence immediately."
+                )
                 return 2
 
         time.sleep(gap_ms / 1000.0)
@@ -203,13 +236,27 @@ def run_probe_sequence(mode: str, slave_id: int, fc: int, gap_ms: int) -> int:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Afore AF5K-SL One-Shot Probe Query Tool")
-    parser.add_argument("--mode", choices=["dry-run", "simulator", "hardware"], default="dry-run",
-                        help="Execution mode (default: dry-run)")
-    parser.add_argument("--slave", type=int, default=1, help="Modbus Slave ID (default: 1)")
-    parser.add_argument("--fc", type=lambda x: int(x, 0), default=0x04,
-                        help="Function Code (0x04 for Input, 0x03 for Holding; default: 0x04)")
-    parser.add_argument("--gap-ms", type=int, default=200, help="Inter-query delay in ms (default: 200)")
+    parser = argparse.ArgumentParser(
+        description="Afore AF5K-SL One-Shot Probe Query Tool"
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["dry-run", "simulator", "hardware"],
+        default="dry-run",
+        help="Execution mode (default: dry-run)",
+    )
+    parser.add_argument(
+        "--slave", type=int, default=1, help="Modbus Slave ID (default: 1)"
+    )
+    parser.add_argument(
+        "--fc",
+        type=lambda x: int(x, 0),
+        default=0x04,
+        help="Function Code (0x04 for Input, 0x03 for Holding; default: 0x04)",
+    )
+    parser.add_argument(
+        "--gap-ms", type=int, default=200, help="Inter-query delay in ms (default: 200)"
+    )
 
     args = parser.parse_args()
     ret = run_probe_sequence(args.mode, args.slave, args.fc, args.gap_ms)
