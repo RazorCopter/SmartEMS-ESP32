@@ -199,6 +199,29 @@ int main() {
   assert(std::string_view(dCloud.safetyReason) == "NONE");
   assert(std::string_view(dCloud.reason) == "CAPTURE_CHARGE_FIRST");
 
+  // Manual ChargeFirst cloud drop (1800 -> 1565W): when finalWatts matches
+  // candidate (no actual safety clamp on candidate), must NOT emit POWER_LIMIT
+  StrategyManager cfManualMgr;
+  Policy cfPol = pred;
+  cfPol.strategy = 1; // ChargeFirst
+  cfPol.surplusOnly = 1;
+  cfPol.surplusDamping = 0;
+  cfPol.predictive = 0;
+  cfPol.chargeFirstW = 1800;
+  auto eCf1 = sample(40, -1800, 10000);
+  eCf1.goodReads = 3;
+  eCf1.batteryVoltage = {52.0, 10000, Quality::Valid};
+  auto dCf1 = cfManualMgr.tick(eCf1, cfPol, 1, 10000);
+  assert(dCf1.finalWatts.has_value() && *dCf1.finalWatts > 0);
+  cfPol.chargeFirstW = *dCf1.finalWatts - 200;
+  auto eCf2 = sample(40, -(*dCf1.finalWatts - 200), 11000);
+  eCf2.goodReads = 3;
+  eCf2.batteryVoltage = {52.0, 11000, Quality::Valid};
+  auto dCf2 = cfManualMgr.tick(eCf2, cfPol, 1, 11000);
+  assert(dCf2.limited == dCf2.candidate);
+  assert(dCf2.finalWatts == dCf2.candidate);
+  assert(std::string_view(dCf2.safetyReason) == "NONE");
+
   // Night cloud/load during rainy ChargeFirst: zero discharge, protects state
   auto eNight = sample(25, 500, 25000);
   eNight.batteryVoltage = {52.0, 25000, Quality::Valid};
