@@ -839,13 +839,18 @@ private:
     int selected = std::clamp(*d.candidate, *d.lower, *d.upper);
     const int bounded = selected;
     d.limited = bounded;
+    const bool solarSurplusLimited =
+        d.strategy != Strategy::SelfUse && *d.candidate > 0 &&
+        !d.gridPermitted &&
+        (*d.upper == std::max(0, d.surplusW) ||
+         (*d.upper == 0 && d.surplusW <= 0));
     if (!voltageSafe)
       d.safetyReason = "VOLTAGE_LIMIT";
     else if (*d.candidate < 0 && reserve_)
       d.safetyReason = "SOC_RESERVE";
     else if (*d.candidate > 0 && soc >= p.ceiling)
       d.safetyReason = "SOC_CEILING";
-    else if (!keepCustomReason && bounded != *d.candidate)
+    else if (!keepCustomReason && bounded != *d.candidate && !solarSurplusLimited)
       d.safetyReason = "POWER_LIMIT";
 
     if (priorW_ && effective_ == d.strategy) {
@@ -879,11 +884,6 @@ private:
     if (finalUpper > *d.upper)
       d.upper = finalUpper;
     d.finalWatts = std::clamp(selected, *d.lower, *d.upper);
-    if (!keepCustomReason && d.strategy != Strategy::SelfUse &&
-        *d.finalWatts != *d.candidate &&
-        selected != *d.finalWatts &&
-        d.safetyReason == std::string_view("NONE"))
-      d.safetyReason = "POWER_LIMIT";
 
     // Explicit disposition: never leave a modified or cancelled candidate
     // without a cause.
