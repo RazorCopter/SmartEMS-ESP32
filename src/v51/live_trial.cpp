@@ -62,6 +62,13 @@ unsigned sampleSeconds = 2;
 uint32_t started = 0, lastWrite = 0, confirmedCount = 0, lastTrace = 0;
 std::optional<uint32_t> lastModeSwitch;
 std::optional<uint32_t> powerLimitSince;
+std::optional<int> syncedInverterSocMinPct;
+std::optional<uint32_t> lastSocMinSyncAttemptMs;
+std::optional<int> syncedInverterExportW;
+std::optional<uint32_t> lastExportSyncAttemptMs;
+constexpr uint16_t kInverterSocMinReg = 0x0BBE;      // Limite SOC (Scarica), scale 0.1 (%)
+constexpr uint16_t kInverterExportLimitReg = 0x07FE; // Limite Potenza Immissione, scale 5 (W)
+constexpr uint32_t kInverterSyncRetryMs = 300000u;   // 5 min retry backoff on failure
 unsigned dailyModeSwitches = 0, accountedModeWrites = 0;
 int switchDay = -1;
 bool budgetLoaded = false;
@@ -575,7 +582,48 @@ void serviceLiveTrial(AforeReader& reader, Decision decision, uint32_t now, bool
         *decision.finalWatts >= *decision.lower && *decision.finalWatts <= *decision.upper &&
         decision.strategy != Strategy::Safe && decision.strategy != Strategy::Native;
     const auto socNow = reader.state().soc.usable(now);
-    const bool floorBreach = socNow && *socNow <= decision.effectiveFloor + 1;
+    // Read-before-write sync of inverter Control registers (0x0BBE SOC_min, 0x07FE Export Cap)
+    if (!trainer && healthy && reader.ownsBus()) {
+        const int targetSocPct = std::clamp(decision.effectiveFloor, 10, 50);
+        if ((!syncedInverterSocMinPct || *syncedInverterSocMinPct != targetSocPct) &&
+            (!lastSocMinSyncAttemptMs || (now - *lastSocMinSyncAttemptMs >= kInverterSyncRetryMs))) {
+            lastSocMinSyncAttemptMs = now;
+            uint16_t obs = 0;
+            bool wrote = false;
+            if (afore::ExternalEmsActuator::syncHoldingRegister(
+                    reader, reader.unit(), kInverterSocMinReg, uint16_t(targetSocPct * 10), &obs, &wrote)) {
+                syncedInverterSocMinPct = targetSocPct;
+                char msg[96]{};
+                snprintf(msg, sizeof(msg), "INVERTER_SOC_MIN_SYNCED reg=0x0BBE pct=%d raw=%u wrote=%d",
+                         targetSocPct, unsigned(obs), wrote ? 1 : 0);
+                recordLog(msg);
+            } else {
+                recordLog("INVERTER_SOC_MIN_SYNC_FAILED reg=0x0BBE");
+            }
+        }
+        if (trialPolicy.exportLimit > 0) {
+            const int targetExportW = std::clamp((trialPolicy.exportLimit / 5) * 5, 0, 5000);
+            if ((!syncedInverterExportW || *syncedInverterExportW != targetExportW) &&
+                (!lastExportSyncAttemptMs || (now - *lastExportSyncAttemptMs >= kInverterSyncRetryMs))) {
+                lastExportSyncAttemptMs = now;
+                uint16_t obs = 0;
+                bool wrote = false;
+                if (afore::ExternalEmsActuator::syncHoldingRegister(
+                        reader, reader.unit(), kInverterExportLimitReg, uint16_t(targetExportW / 5), &obs, &wrote)) {
+                    syncedInverterExportW = targetExportW;
+                    char msg[96]{};
+                    snprintf(msg, sizeof(msg), "INVERTER_EXPORT_LIMIT_SYNCED reg=0x07FE w=%d raw=%u wrote=%d",
+                             targetExportW, unsigned(obs), wrote ? 1 : 0);
+                    recordLog(msg);
+                } else {
+                    recordLog("INVERTER_EXPORT_LIMIT_SYNC_FAILED reg=0x07FE");
+                }
+            }
+        }
+    }
+    const bool inverterEnforcesFloor =
+        syncedInverterSocMinPct.has_value() && *syncedInverterSocMinPct >= decision.effectiveFloor;
+    const bool floorBreach = !inverterEnforcesFloor && socNow && *socNow <= decision.effectiveFloor + 1;
     const std::string_view safetyView(decision.safetyReason);
     const bool isPowerLimitOnly = safetyView == "POWER_LIMIT";
     if (executor->nativeDelegated() && isPowerLimitOnly) {
@@ -585,11 +633,13 @@ void serviceLiveTrial(AforeReader& reader, Decision decision, uint32_t now, bool
     }
     const bool sustainedPowerLimit = isPowerLimitOnly && powerLimitSince && (now - *powerLimitSince >= 10000);
     const bool hardSafetyActive = safetyView != "NONE" && !isPowerLimitOnly;
+    const bool socOkForNative = inverterEnforcesFloor ||
+        (socNow && *socNow >= decision.effectiveFloor + std::max(trialPolicy.hysteresis, 3));
     const bool canDelegateNative = !trainer && trialPolicy.delegateNativeSelfUse == 1 &&
         nativeMode == 0 && decision.strategy == Strategy::SelfUse &&
         trialPolicy.gridTarget == 0 &&
         safetyView == "NONE" &&
-        socNow && *socNow >= decision.effectiveFloor + std::max(trialPolicy.hysteresis, 3);
+        socOkForNative;
     const bool mustResumeExternal = !canDelegateNative &&
         (trainer || !socNow || floorBreach ||
          decision.strategy != Strategy::SelfUse ||

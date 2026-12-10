@@ -59,6 +59,30 @@ public:
         return false;
     }
 
+    // Safe read-before-write for Afore Control holding registers
+    // (FC03 read -> compare -> FC10 single-register write only if different -> FC03 verify).
+    static bool syncHoldingRegister(ExternalEmsBus& bus, uint8_t unit, uint16_t reg,
+                                    uint16_t targetRaw, uint16_t* observedOut = nullptr,
+                                    bool* wroteOut = nullptr) {
+        if (wroteOut) *wroteOut = false;
+        if (unit < 1 || unit > 247 || !bus.ownsBus()) return false;
+        uint16_t current = 0;
+        if (!bus.readHolding(unit, reg, &current, 1)) return false;
+        if (observedOut) *observedOut = current;
+        if (current == targetRaw) return true;
+        std::array<uint8_t, 11> frame{};
+        size_t length = 0;
+        if (modbus::buildWriteMultipleRegisters(unit, reg, &targetRaw, 1,
+                frame.data(), frame.size(), length) != modbus::BuildResult::Ok)
+            return false;
+        if (!bus.writeFrame(frame.data(), length)) return false;
+        if (wroteOut) *wroteOut = true;
+        uint16_t verify = 0;
+        if (!bus.readHolding(unit, reg, &verify, 1)) return false;
+        if (observedOut) *observedOut = verify;
+        return verify == targetRaw;
+    }
+
     bool verifyNativeMode() override {
         return observedNativeMode(bus_, unit_) == nativeMode_;
     }

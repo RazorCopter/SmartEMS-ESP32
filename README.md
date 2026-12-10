@@ -4,7 +4,7 @@
 
 **Autonomous Edge Energy Management System (EMS) Firmware for ESP32-S3 & Afore Hybrid Inverters**
 
-[![Firmware](https://img.shields.io/badge/firmware-v5.2.9--live--ESP32-00d4aa?style=for-the-badge)](https://github.com/RazorCopter/SmartEMS-ESP32)
+[![Firmware](https://img.shields.io/badge/firmware-v5.3.0--live--ESP32-00d4aa?style=for-the-badge)](https://github.com/RazorCopter/SmartEMS-ESP32)
 [![Platform](https://img.shields.io/badge/ESP32--S3-Waveshare%201CH%20Relay-3b82f6?style=for-the-badge&logo=espressif&logoColor=white)](https://www.waveshare.com/esp32-s3-relay-1ch.htm)
 [![Protocol](https://img.shields.io/badge/RS485-Modbus%20RTU-f59e0b?style=for-the-badge)](#rs485-resilience--failsafe-architecture)
 [![Companion](https://img.shields.io/badge/Dashboard-SmartEMS--Companion-10b981?style=for-the-badge)](https://github.com/RazorCopter/SmartEMS-Companion)
