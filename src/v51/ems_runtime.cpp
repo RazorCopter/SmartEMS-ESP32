@@ -75,13 +75,13 @@ bool cycleStateRestored=false;
 
 template<typename T> void formatOpt(char* buf, size_t cap, size_t& pos, std::optional<T> value);
 template<> void formatOpt<int>(char* buf, size_t cap, size_t& pos, std::optional<int> value) {
-    if (pos >= cap) return;
+    if (pos + 1 >= cap) return;
     const int n = value ? snprintf(buf + pos, cap - pos, "%d", *value)
                         : snprintf(buf + pos, cap - pos, "null");
     if (n > 0) pos += std::min(size_t(n), cap - pos - 1);
 }
 template<> void formatOpt<double>(char* buf, size_t cap, size_t& pos, std::optional<double> value) {
-    if (pos >= cap) return;
+    if (pos + 1 >= cap) return;
     const int n = value ? snprintf(buf + pos, cap - pos, "%.6g", *value)
                         : snprintf(buf + pos, cap - pos, "null");
     if (n > 0) pos += std::min(size_t(n), cap - pos - 1);
@@ -95,32 +95,31 @@ size_t formatAudit(char* buf, size_t cap, const EnergyState& e, const Policy& p,
     stamp.uptime = now;
     size_t pos = 0;
     auto addStr = [&](const char* s) {
-        if (pos >= cap || !s) return;
+        if (pos + 1 >= cap || !s) return;
         const int n = snprintf(buf + pos, cap - pos, "%s", s);
         if (n > 0) pos += std::min(size_t(n), cap - pos - 1);
     };
-    const int nHead = snprintf(buf, cap, "{\"schema\":1,\"source\":\"%s\",\"seq\":%lu",
-                               provenance, static_cast<unsigned long>(seq));
-    if (nHead > 0) pos += std::min(size_t(nHead), cap - 1);
-    pos += formatClock(buf + pos, cap - pos, stamp);
+    auto appendFmt = [&](int n) {
+        if (n > 0 && pos + 1 < cap) pos += std::min(size_t(n), cap - pos - 1);
+    };
+    appendFmt(snprintf(buf, cap, "{\"schema\":1,\"source\":\"%s\",\"seq\":%lu",
+                       provenance, static_cast<unsigned long>(seq)));
+    if (pos + 1 < cap) pos = std::min(cap - 1, pos + formatClock(buf + pos, cap - pos, stamp));
     const auto socOpt = essential(e.soc, now, p.staleMs);
     const auto gridOpt = essential(e.grid, now, p.staleMs);
-    const int nMid = snprintf(buf + pos, cap - pos,
+    if (pos + 1 < cap) appendFmt(snprintf(buf + pos, cap - pos,
         ",\"strategy\":\"%s\",\"configured\":\"%s\",\"previous\":\"%s\",\"state\":\"%s\",\"transition\":\"%s\",\"soc\":",
         strategyName(d.strategy), strategyName(d.configured), strategyName(d.previous),
-        d.state, d.transition);
-    if (nMid > 0) pos += std::min(size_t(nMid), cap - pos - 1);
+        d.state, d.transition));
     formatOpt(buf, cap, pos, socOpt);
     addStr(",\"grid_w\":"); formatOpt(buf, cap, pos, gridOpt);
-    const int nQual = snprintf(buf + pos, cap - pos,
+    if (pos + 1 < cap) appendFmt(snprintf(buf + pos, cap - pos,
         ",\"quality\":{\"soc\":\"%s\",\"grid\":\"%s\"},\"battery_w\":",
-        socOpt ? "valid" : "unavailable", gridOpt ? "valid" : "unavailable");
-    if (nQual > 0) pos += std::min(size_t(nQual), cap - pos - 1);
+        socOpt ? "valid" : "unavailable", gridOpt ? "valid" : "unavailable"));
     formatOpt(buf, cap, pos, essential(e.battery, now, p.staleMs));
     addStr(",\"load_w\":"); formatOpt(buf, cap, pos, essential(e.load, now, p.staleMs));
     addStr(",\"pv_w\":"); formatOpt(buf, cap, pos, essential(e.pv, now, p.staleMs));
-    const int nSafe = snprintf(buf + pos, cap - pos, ",\"safety_reason\":\"%s\",\"limited_w\":", d.safetyReason);
-    if (nSafe > 0) pos += std::min(size_t(nSafe), cap - pos - 1);
+    if (pos + 1 < cap) appendFmt(snprintf(buf + pos, cap - pos, ",\"safety_reason\":\"%s\",\"limited_w\":", d.safetyReason));
     formatOpt(buf, cap, pos, d.limited);
     addStr(",\"candidate_w\":"); formatOpt(buf, cap, pos, d.candidate);
     addStr(",\"simulated_w\":"); formatOpt(buf, cap, pos, d.finalWatts);
@@ -128,24 +127,21 @@ size_t formatAudit(char* buf, size_t cap, const EnergyState& e, const Policy& p,
     addStr(",\"safety_max_w\":"); formatOpt(buf, cap, pos, d.upper);
     addStr(",\"missing_wh\":"); formatOpt(buf, cap, pos, d.missingWh);
     addStr(",\"average_w\":"); formatOpt(buf, cap, pos, d.averageW);
-    const int nTail = snprintf(buf + pos, cap - pos,
+    if (pos + 1 < cap) appendFmt(snprintf(buf + pos, cap - pos,
         ",\"unreachable\":%s,\"effective_soc_min\":%d,\"recommended_charge_a\":%d"
         ",\"season\":\"%s\",\"predictive_phase\":\"%s\",\"fog_active\":%s,\"low_sun_mode\":%s"
         ",\"reason\":\"%s\",\"disposition\":\"%s\",\"executed\":%s,\"applied\":",
         d.unreachable ? "true" : "false", d.effectiveFloor, d.recommendedChargeA,
         d.seasonName, d.phase, d.fogActive ? "true" : "false", d.lowSunMode ? "true" : "false",
-        d.reason, d.disposition, executed ? "true" : "false");
-    if (nTail > 0) pos += std::min(size_t(nTail), cap - pos - 1);
+        d.reason, d.disposition, executed ? "true" : "false"));
     formatOpt(buf, cap, pos, applied);
-    const int nAux = snprintf(buf + pos, cap - pos, ",\"aux1\":\"%s\",\"modbus_write_count\":%u",
+    if (pos + 1 < cap) appendFmt(snprintf(buf + pos, cap - pos, ",\"aux1\":\"%s\",\"modbus_write_count\":%u",
                               auxOn() ? "ON" : "OFF",
-                              strcmp(provenance, "MEASURED") == 0 ? modbusWriteCount() : 0u);
-    if (nAux > 0) pos += std::min(size_t(nAux), cap - pos - 1);
+                              strcmp(provenance, "MEASURED") == 0 ? modbusWriteCount() : 0u));
     if (includeMeasuredExtras) {
-        const int nLive = snprintf(buf + pos, cap - pos, ",\"live_trial_active\":%s,\"ha_inputs\":",
-                                   liveTrialActive() ? "true" : "false");
-        if (nLive > 0) pos += std::min(size_t(nLive), cap - pos - 1);
-        pos += haSummaryBrief(buf + pos, cap - pos);
+        if (pos + 1 < cap) appendFmt(snprintf(buf + pos, cap - pos, ",\"live_trial_active\":%s,\"ha_inputs\":",
+                                   liveTrialActive() ? "true" : "false"));
+        if (pos + 1 < cap) pos = std::min(cap - 1, pos + haSummaryBrief(buf + pos, cap - pos));
     }
     addStr("}");
     buf[pos < cap ? pos : cap - 1] = '\0';
