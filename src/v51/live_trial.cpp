@@ -49,6 +49,8 @@ struct LiveTrialSnapshot {
     uint32_t trainerPendingAgeMs = 0;
     uint32_t trainerSampleAgeMs = 0;
     std::optional<uint32_t> trainerPhysicalAgeMs;
+    std::optional<int> inverterSocMinPct;
+    std::optional<int> inverterExportLimitW;
 };
 LiveTrialSnapshot snapshot;
 LiveFailsafeMachine failsafe;
@@ -187,6 +189,8 @@ void publishSnapshot(uint32_t now) {
     s.trainerPendingAgeMs = debug.pendingAgeMs;
     s.trainerSampleAgeMs = debug.sampleAgeMs;
     s.trainerPhysicalAgeMs = debug.physicalAgeMs;
+    s.inverterSocMinPct = syncedInverterSocMinPct;
+    s.inverterExportLimitW = syncedInverterExportW;
     const std::lock_guard guard(trialMutex);
     if (hasTrainerConfig) {
         s.trainer = reqTrainer;
@@ -431,6 +435,10 @@ void appendLiveTrialStatus(JsonObject out) {
     out["trainer_sample_age_ms"] = s.trainerSampleAgeMs;
     out["trainer_physical_age_ms"] = nullptr;
     if (s.trainerPhysicalAgeMs) out["trainer_physical_age_ms"] = *s.trainerPhysicalAgeMs;
+    out["inverter_soc_min_pct"] = nullptr;
+    if (s.inverterSocMinPct) out["inverter_soc_min_pct"] = *s.inverterSocMinPct;
+    out["inverter_export_limit_w"] = nullptr;
+    if (s.inverterExportLimitW) out["inverter_export_limit_w"] = *s.inverterExportLimitW;
 }
 
 void serviceLiveTrial(AforeReader& reader, Decision decision, uint32_t now, bool healthy) {
