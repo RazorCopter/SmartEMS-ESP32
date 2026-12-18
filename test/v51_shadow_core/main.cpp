@@ -188,13 +188,13 @@ int main() {
   assert(dRainy.finalWatts == 1800);
   assert(std::string_view(dRainy.safetyReason) == "NONE");
 
-  // Small cloud drop < deadband (1800 -> 1790W) is held steady by
+  // Small cloud drop < deadband (1800 -> 1790W) is capped despite
   // surplusDamping and must NOT emit false POWER_LIMIT warning
   auto eCloud = sample(25, -1790, 21000);
   eCloud.batteryVoltage = {52.0, 21000, Quality::Valid};
   auto dCloud =
       rainyMgr.tick(eCloud, pred, 1, 21000, &winterDay, std::nullopt, &rainy);
-  assert(dCloud.finalWatts == 1800);
+  assert(dCloud.finalWatts == 1790);
   assert(*dCloud.finalWatts >= *dCloud.lower && *dCloud.finalWatts <= *dCloud.upper);
   assert(std::string_view(dCloud.safetyReason) == "NONE");
   assert(std::string_view(dCloud.reason) == "CAPTURE_CHARGE_FIRST");
@@ -354,13 +354,13 @@ int main() {
   sunnyWin.tm_hour = 14;
   sunnyWin.tm_min = 0;
   PredictiveInputs lateSunny = sunny;
-  lateSunny.remainingForecastKwh = 3.0;
+  lateSunny.remainingForecastKwh = 4.0;
   auto dR1 = winMgr.tick(sample(85, -1200, 10000), pred, 1, 10000, &sunnyWin,
                          std::nullopt, &lateSunny);
   assert(dR1.strategy == Strategy::Target);
   sunnyWin.tm_hour = 15;
   sunnyWin.tm_min = 15;
-  lateSunny.remainingForecastKwh = 0.2;
+  lateSunny.remainingForecastKwh = 1.2;
   dR1 = winMgr.tick(sample(95, -400, 14000), pred, 1, 14000, &sunnyWin,
                     std::nullopt, &lateSunny);
   assert(dR1.strategy == Strategy::Target &&
@@ -385,7 +385,7 @@ int main() {
   assert(dR3.strategy == Strategy::Target);
 
   // R4: Winter sunny morning (Nov 19, SOC=25%, today=16 kWh, tomorrow=15 kWh)
-  // enters GentleCharge (< 50A)
+  // stays in Charge First even with ample surplus
   StrategyManager winSunnyMgr;
   PredictiveInputs winSunny = sunny;
   winSunny.todayTotalKwh = 16.0;
@@ -396,8 +396,52 @@ int main() {
   auto dR4 = winSunnyMgr.tick(eWin25, pred, 1, 30000, &winterDay, std::nullopt,
                               &winSunny);
   assert(dR4.winterSeason && !dR4.lowSunMode &&
-         dR4.strategy == Strategy::Target && dR4.recommendedChargeA > 0 &&
-         dR4.recommendedChargeA < 50);
+         dR4.strategy == Strategy::ChargeFirst && dR4.recommendedChargeA == 50);
+
+  // Persisted summer plans cannot bypass winter eligibility or the reserve.
+  StrategyManager seasonal;
+  seasonal.restorePredictiveState(gentleMgr.exportPredictiveState());
+  assert(seasonal.tick(eWin25, pred, 1, 30000, &winterDay, std::nullopt, &winSunny).strategy == Strategy::ChargeFirst);
+  assert(seasonal.tick(eWin25, pred, 1, 30000, nullptr, std::nullopt, &winSunny).strategy == Strategy::Safe);
+  tm leap = winterDay;
+  leap.tm_mon = 1;
+  leap.tm_mday = 29;
+  assert(seasonal.tick(eWin25, pred, 1, 30000, &leap, std::nullopt, &winSunny).winterSeason);
+  PredictiveInputs humid = winSunny;
+  humid.weatherValid = true;
+  humid.spreadC = 0.1;
+  humid.radiationWm2 = 0;
+  tm night = winterDay;
+  night.tm_hour = 0;
+  assert(!seasonal.tick(eWin25, pred, 1, 30000, &night, std::nullopt, &humid).fogActive);
+  humid.daylightForecast = true;
+  assert(seasonal.tick(eWin25, pred, 1, 30000, &winterDay, std::nullopt, &humid).fogActive);
+  StrategyManager smog;
+  assert(smog.tick(eSunny, pred, 1, 10000, &summerDay, std::nullopt, &humid).strategy == Strategy::ChargeFirst);
+
+  Policy strict = pred;
+  strict.charge = strict.chargeFirstW = 2560;
+  strict.ramp = 250;
+  strict.surplusOnly = strict.surplusDamping = 1;
+  for (const auto &step : {std::pair<int,int>{96,54}, {60,56}, {40,50}}) {
+    StrategyManager caps;
+    auto first = sample(40, -3000, 1000);
+    first.batteryVoltage = {54, 1000, Quality::Valid};
+    assert(caps.tick(first, strict, 1, 1000, &winterDay).finalWatts == 2560);
+    auto next = sample(step.first, -3000, 2000);
+    next.batteryVoltage = {double(step.second), 2000, Quality::Valid};
+    auto limited = caps.tick(next, strict, 1, 2000, &winterDay);
+    const int limit = step.second == 50 ? 2500 : step.second == 56 ? 640 : 1280;
+    assert(limited.upper == limit && limited.finalWatts == limit);
+  }
+  StrategyManager continuous;
+  for (unsigned tick = 0; tick <= 481; ++tick) {
+    const unsigned now = 1000 + tick * 1000;
+    auto result = continuous.tick(sample(tick == 180 ? 99 : 100, -500, now),
+                                  strict, 1, now, &winterDay);
+    if (tick == 181) assert(result.holdRemainingSec == 300);
+    assert(result.strategy == (tick == 481 ? Strategy::SelfUse : Strategy::ChargeFirst));
+  }
 
   // R5: Winter sunny today + rainy tomorrow (< lowSunKwh) enters
   // CaptureChargeFirst
@@ -456,7 +500,7 @@ int main() {
   clearWeather.weatherValid = false;
   dFog = fogMgr.tick(sample(35, -1800, 10000 + 3600000), pred, 1,
                      10000 + 3600000, &winterDay, std::nullopt, &clearWeather);
-  assert(!dFog.fogActive && dFog.strategy == Strategy::Target);
+  assert(!dFog.fogActive && dFog.strategy == Strategy::ChargeFirst);
   // Rollover test
   clearWeather.weatherValid = true;
   clearWeather.fog = true;
@@ -599,15 +643,15 @@ int main() {
   // Surplus jumps back to 1600: damped K=0.5 rise -> 600 + (1600-600)/2 = 1100
   assert(dampCf.tick(sample(50, -1600, 3000), dampPol, 1, 3000).finalWatts == 1100);
 
-  // With surplusDamping=1: damps drop symmetrically (anti-oscillation) and cancels Afore +6% overshoot
+  // With surplusDamping=1: clamp to actual surplus and compensate for Afore +6% overshoot
   dampPol.surplusDamping = 1;
   StrategyManager dampCfSmooth;
   assert(dampCfSmooth.tick(sample(50, -1400, 1000), dampPol, 1, 1000).finalWatts == 1400);
   // Load spike (+300W) while Afore overshoots battery_w=1480 (> priorW=1400):
-  // effBatt=1400, grid=300 -> surplus=1100 -> damped drop: 1400 - (1400-1100)/2 = 1250W (no double-cut!)
+  // effBatt=1400, grid=300 -> surplus=1100 -> final command capped at 1100W
   EnergyState eCfSpike = sample(50, 300, 2000);
   eCfSpike.battery = {1480.0, 2000, Quality::Valid};
-  assert(dampCfSmooth.tick(eCfSpike, dampPol, 1, 2000).finalWatts == 1250);
+  assert(dampCfSmooth.tick(eCfSpike, dampPol, 1, 2000).finalWatts == 1100);
 
   // ChargeFirst with surplusOnly=0, gridCharge=0: prefers true AC-side net balance
   // (battery_w + inverter_w) over inflated DC pv_w so inverter_w never goes negative
@@ -683,12 +727,12 @@ int main() {
   w2Drop.battery = {0.0, 2000, Quality::Valid};
   assert(w2CollapseMgr.tick(w2Drop, w2Pol, 1, 2000).finalWatts == 0);
 
-  // 2) Mild drop 1500W -> 1350W: smoothly damped (1500 - 150*50% = 1425W)
+  // 2) Mild drop 1500W -> 1350W: strict surplus cap takes precedence over damping
   StrategyManager w2MildMgr;
   assert(w2MildMgr.tick(w2Start, w2Pol, 1, 1000).finalWatts == 1500);
   EnergyState w2Mild = sample(60, -1350, 2000);
   w2Mild.battery = {0.0, 2000, Quality::Valid};
-  assert(w2MildMgr.tick(w2Mild, w2Pol, 1, 2000).finalWatts == 1425);
+  assert(w2MildMgr.tick(w2Mild, w2Pol, 1, 2000).finalWatts == 1350);
 
   // 3) Overshoot effBattW: with priorW_=300W and batt=1000W (grid=0), effBattW=950W (not 300W)
   StrategyManager w2OverMgr;
@@ -701,7 +745,7 @@ int main() {
   assert(dW2Over.surplusW == 950);
 
   // Wave 3 Test: Summer without Home Assistant (July 09:30, SOC 50%, pred=nullptr)
-  // must select GentleCharge (GENTLE_TARGET) instead of CaptureChargeFirst.
+  // requires a valid forecast before automatic gentle charging.
   Policy w3Summer = pred;
   w3Summer.strategy = 0;
   w3Summer.predictive = 1;
@@ -719,9 +763,9 @@ int main() {
   eJuly.batteryVoltage = {52.0, 1000, Quality::Valid};
   auto dJuly = w3SummerMgr.tick(eJuly, w3Summer, 1, 1000, &julyMorning, std::nullopt, nullptr);
   assert(!dJuly.winterSeason);
-  assert(!dJuly.lowSunMode);
-  assert(dJuly.strategy == Strategy::Target);
-  assert(std::string_view(dJuly.phase) == "GENTLE_TARGET");
+  assert(dJuly.lowSunMode);
+  assert(dJuly.strategy == Strategy::ChargeFirst);
+  assert(std::string_view(dJuly.phase) == "CAPTURE_CHARGE_FIRST");
 
   // Configurable Fog Protection tests
   {

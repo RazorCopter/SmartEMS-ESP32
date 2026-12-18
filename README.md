@@ -4,7 +4,7 @@
 
 **Autonomous Edge Energy Management System (EMS) Firmware for ESP32-S3 & Afore Hybrid Inverters**
 
-[![Firmware](https://img.shields.io/badge/firmware-v5.3.1--live--ESP32-00d4aa?style=for-the-badge)](https://github.com/RazorCopter/SmartEMS-ESP32)
+[![Firmware](https://img.shields.io/badge/firmware-v5.3.2--live--ESP32-00d4aa?style=for-the-badge)](https://github.com/RazorCopter/SmartEMS-ESP32)
 [![Platform](https://img.shields.io/badge/ESP32--S3-Waveshare%201CH%20Relay-3b82f6?style=for-the-badge&logo=espressif&logoColor=white)](https://www.waveshare.com/esp32-s3-relay-1ch.htm)
 [![Protocol](https://img.shields.io/badge/RS485-Modbus%20RTU-f59e0b?style=for-the-badge)](#rs485-resilience--failsafe-architecture)
 [![Companion](https://img.shields.io/badge/Dashboard-SmartEMS--Companion-10b981?style=for-the-badge)](https://github.com/RazorCopter/SmartEMS-Companion)
@@ -96,29 +96,19 @@ SmartEMS separates **authority** (`SHADOW` vs `LIVE`) from the **energy strategy
 | **Charge First — Surplus Only** | `1` (`surplus_only = 1`) | **Recommended for Winter LFP balancing.** House loads are served first by PV; only excess PV charges the battery up to `soc_target` (100%) without drawing from the grid (`grid_charge = 0`). |
 | **Charge First — All PV** | `1` (`surplus_only = 0`) | Directs 100% of PV production into the battery until `soc_target`; house loads draw from the grid in the meantime. |
 | **Target SOC** | `4` | Schedules battery charging to reach `soc_target` by `deadline_minute` (e.g. `15:30`), optionally aided by `grid_charge = 1`. |
-| **Maintenance (LFP Balancing)** | `5` | One-shot cell-balancing cycle to `maintenance_soc` (e.g. 90–100%) with `full_hold_s` top-balancing hold, then automatically returns to the fallback strategy. |
+| **Maintenance (LFP Balancing)** | `5` | One-shot cell-balancing cycle to `maintenance_soc` (e.g. 90–100%) with `hold_s` top-balancing hold, then automatically returns to the fallback strategy. |
 | **Native Inverter / Safe Mode** | `2` / `3` | `2`: Pass-through to native inverter control (ESP32 observes only). `3`: Precautionary `0 W` hold. |
 
-### 3. Predictive & Seasonal Layer (`predictive = 1`, `auto_season = 1`)
+### 3. Predictive and seasonal control
 
-- **Spring / Summer (`winter_end` → `winter_start`):**
-  - Uses `summer_soc_min` (default `10%`).
-  - Modulates charge current (`recommended_charge_a`) using Home Assistant `forecast_solar` + `forecast_ratio` to reach `soc_target` smoothly before `deadline_minute` (`anticipation_min` buffer), reducing midday clipping and battery heat.
-- **Autumn / Winter (`winter_start` → `winter_end`):**
-  - Uses `winter_soc_min` (default `20%`) to preserve backup reserve.
-  - Enables **`low_sun_mode`** when remaining solar forecast falls below `low_sun_kwh` (default `8 kWh`).
-  - Enables **Fog Protection** (`fog_protection = 1`, using HA `weather` spread/radiation) to temporarily raise `effective_soc_min` during persistent fog/low-irradiance mornings.
+With `predictive = 1`, base strategies 0 and 1 run the automatic cycle. Manual Target SOC and Maintenance remain explicit operations. The winter dates govern automatic charging eligibility. The `auto_season` switch selects seasonal reserve limits.
 
-### 4. Recommended Setup Profiles
+- **Winter** (default 25 October through the end of February). Charge First captures available surplus and blocks discharge. Weather and the forecast inform the energy estimate. Automatic Target SOC stays disabled even on sunny days.
+- **Spring and summer**. Automatic Target SOC requires adequate forecast surplus through the deadline. The controller schedules watts using the configured anticipation margin. Unavailable or inadequate forecasts and active fog protection favour Charge First.
+- **Full charge**. The target must hold continuously for `full_hold_s` (default 300 seconds). A dip or invalid sample resets the timer. Self Use follows completion. Native delegation also requires healthy control, safety clearance, switching budget and cooldown. At reserve the cycle returns to Charge First.
+- **Power limits**. The final setpoint always respects the original envelope after damping and ramping. Confirmed setpoints are distinct from measured battery power.
 
-- **Balanced Winter LFP Setup (High Self-Consumption + Periodic 100% Calibration):**
-  - `operating_mode = LIVE`, `strategy = 1` (`CHARGE_FIRST`), `surplus_only = 1` (*Surplus Only*), `grid_charge = 0`
-  - `delegate_native_self_use = 1`, `predictive = 1`, `auto_season = 1`
-  - `summer_soc_min = 10%`, `winter_soc_min = 20%`, `soc_target = 100%`, `low_sun_kwh = 8`
-  - *Why it works:* During low-sun days it prioritizes Self-Use when loads exceed PV, and uses PV surplus to reach 100% every 1–2 sunny days to keep LFP cells balanced without wasting energy on grid round-trips.
-- **Pure Self-Consumption Setup (Maximum Daily Cycling):**
-  - `operating_mode = LIVE`, `strategy = 0` (`SELF_USE`), `delegate_native_self_use = 1`, `predictive = 1`
-  - Trigger `MAINTENANCE` (`strategy = 5`) every 5–7 days in winter to recalibrate BMS SOC at 100%.
+See the [pre-fix control audit](docs/ems-control-audit-2026-12-18.md) for reproduction cases and historical measurements.
 
 ---
 

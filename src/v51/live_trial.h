@@ -5,13 +5,15 @@
 namespace heliograph::v51 {
 #ifdef V51_LIVE_TRIAL
 #undef V51_BUILD_ID
-#define V51_BUILD_ID "v5.3.1-live-ESP32"
+#define V51_BUILD_ID "v5.3.2-live-ESP32"
 bool liveTrialActive();
 bool liveTrialExecuted();
+bool liveNativeDelegated();
 std::optional<int> liveTrialAppliedWatts();
 void disarmLiveTrialSync();
 #else
 inline constexpr bool liveTrialActive() { return false; }
+inline constexpr bool liveNativeDelegated() { return false; }
 inline constexpr bool liveTrialExecuted() { return false; }
 inline std::optional<int> liveTrialAppliedWatts() { return std::nullopt; }
 inline void disarmLiveTrialSync() {}

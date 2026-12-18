@@ -138,9 +138,16 @@ size_t formatAudit(char* buf, size_t cap, const EnergyState& e, const Policy& p,
     if (pos + 1 < cap) appendFmt(snprintf(buf + pos, cap - pos, ",\"aux1\":\"%s\",\"modbus_write_count\":%u",
                               auxOn() ? "ON" : "OFF",
                               strcmp(provenance, "MEASURED") == 0 ? modbusWriteCount() : 0u));
+    if (includeMeasuredExtras && d.seasonName != std::string_view("UNKNOWN") && pos + 1 < cap) {
+        appendFmt(snprintf(buf + pos, cap - pos, ",\"fog_source\":\"%s\"", d.fogSource));
+        if (d.holdRemainingSec >= 0)
+            appendFmt(snprintf(buf + pos, cap - pos, ",\"hold_remaining_s\":%d", d.holdRemainingSec));
+        if (d.expectedSurplusWh >= 0)
+            appendFmt(snprintf(buf + pos, cap - pos, ",\"expected_surplus_wh\":%d", d.expectedSurplusWh));
+    }
     if (includeMeasuredExtras) {
-        if (pos + 1 < cap) appendFmt(snprintf(buf + pos, cap - pos, ",\"live_trial_active\":%s,\"ha_inputs\":",
-                                   liveTrialActive() ? "true" : "false"));
+        if (pos + 1 < cap) appendFmt(snprintf(buf + pos, cap - pos, ",\"live_delegated_native\":%s,\"live_trial_active\":%s,\"ha_inputs\":",
+                                   liveNativeDelegated() ? "true" : "false", liveTrialActive() ? "true" : "false"));
         if (pos + 1 < cap) pos = std::min(cap - 1, pos + haSummaryBrief(buf + pos, cap - pos));
     }
     addStr("}");
@@ -323,13 +330,13 @@ esp_err_t replayM9b(httpd_req_t* r) {
     ctx->pred.forecastValid = true;
     ctx->pred.todayTotalKwh = 18.0;
     ctx->pred.tomorrowTotalKwh = 16.0;
-    ctx->pred.remainingForecastKwh = 3.0;
+    ctx->pred.remainingForecastKwh = 4.0;
     ctx->pred.loadProfileValid = true;
     ctx->pred.loadTodayKw = 0.6;
     ctx->e = makeState(85, -1200, 10000);
     if (!emit("summer_1515_soc95", "init_1400_soc85", "INIT", ctx->mgr, ctx->e, ctx->p, 1, 10000, &ctx->cal, &ctx->pred)) return ESP_FAIL;
     ctx->cal.tm_hour = 15; ctx->cal.tm_min = 15;
-    ctx->pred.remainingForecastKwh = 0.2;
+    ctx->pred.remainingForecastKwh = 1.2;
     ctx->e = makeState(95, -400, 14000);
     if (!emit("summer_1515_soc95", "at_1515_soc95", cyclePhaseLabel(ctx->mgr.exportPredictiveState().phase), ctx->mgr, ctx->e, ctx->p, 1, 14000, &ctx->cal, &ctx->pred)) return ESP_FAIL;
 
@@ -370,7 +377,7 @@ esp_err_t replayM9b(httpd_req_t* r) {
     ctx->pred.forecastValid = true;
     ctx->pred.todayTotalKwh = 18.0;
     ctx->pred.tomorrowTotalKwh = 16.0;
-    ctx->pred.remainingForecastKwh = 0.2;
+    ctx->pred.remainingForecastKwh = 1.2;
     ctx->e = makeState(95, -400, 10000);
     ctx->mgr.tick(ctx->e, ctx->p, 1, 10000, &ctx->cal, std::nullopt, &ctx->pred);
     ctx->cal.tm_hour = 15; ctx->cal.tm_min = 30;
@@ -424,11 +431,11 @@ esp_err_t replayM9b(httpd_req_t* r) {
     th += 4000; ctx->mgr.tick(makeState(100, -200, th), ctx->p, 1, th, &ctx->cal, std::nullopt, &ctx->pred);
     th += 20000;
     if (!emit("stale_telemetry_during_full_hold", "stale_gap", cyclePhaseLabel(ctx->mgr.exportPredictiveState().phase), ctx->mgr, makeState(100, -200, 10000), ctx->p, 1, th, &ctx->cal, &ctx->pred)) return ESP_FAIL;
-    for (int i = 0; i < 74; ++i) {
+    for (int i = 0; i < 75; ++i) {
         th += 4000;
         ctx->mgr.tick(makeState(100, -200, th), ctx->p, 1, th, &ctx->cal, std::nullopt, &ctx->pred);
     }
-    if (!emit("stale_telemetry_during_full_hold", "resumed_297s_still_holding", cyclePhaseLabel(ctx->mgr.exportPredictiveState().phase), ctx->mgr, makeState(100, -200, th), ctx->p, 1, th, &ctx->cal, &ctx->pred)) return ESP_FAIL;
+    if (!emit("stale_telemetry_during_full_hold", "resumed_296s_still_holding", cyclePhaseLabel(ctx->mgr.exportPredictiveState().phase), ctx->mgr, makeState(100, -200, th), ctx->p, 1, th, &ctx->cal, &ctx->pred)) return ESP_FAIL;
     th += 4000;
     if (!emit("stale_telemetry_during_full_hold", "completed_full_300s", cyclePhaseLabel(ctx->mgr.exportPredictiveState().phase), ctx->mgr, makeState(100, 500, th), ctx->p, 1, th, &ctx->cal, &ctx->pred)) return ESP_FAIL;
 

@@ -30,6 +30,7 @@ constexpr auto kAux=GPIO_NUM_47;
 struct ForecastSlotBrief {
     int64_t start = 0;
     double kwh = 0.0;
+    int duration = 1800;
 };
 struct Input {
     const char* name;
@@ -50,10 +51,11 @@ struct Input {
     bool fogVal = false;
     bool hasFog = false;
     double spreadC = 99.0;
-    double radiationWm2 = 0.0;
+    double radiationWm2 = -1.0, visibilityKm = -1.0;
     double loadTodayKw = 0.0;
     double loadTomorrowKw = 0.0;
     bool hasLoad = false;
+    int loadDay = 0;
 };
 std::array<Input,5> inputs{{{"forecast_solar",50400},{"forecast_ratio",1800},
     {"weather",1800},{"load_profile",172800},{"heartbeat",90}}};
@@ -107,6 +109,9 @@ bool forecast(JsonVariantConst v,time_t now) {
             auto start=row["start"].as<int64_t>();
             if(!row["start"].is<int64_t>() || start<=previous || start<now-90000 ||
                start>now+183600 || !range(row["kw"],0,100)) return false;
+            if (!row["duration_s"].isNull() && (!row["duration_s"].is<int>() ||
+                !range(row["duration_s"], 1, 86400))) return false;
+            if (!row["kwh"].isNull() && !range(row["kwh"], 0, 2400)) return false;
             previous=start;
             ++count;
         }
@@ -301,8 +306,9 @@ bool acceptHaInput(const char* kind,const char* data,size_t size) {
         for(auto row:v["today"].as<JsonArrayConst>()) {
             if(it->forecastSlotCount>=50) break;
             const int64_t s = row["start"].as<int64_t>();
-            const double kwh = row["kwh"].is<double>() ? row["kwh"].as<double>() : row["kw"].as<double>() * 0.5;
-            it->forecastSlots[it->forecastSlotCount++] = {s, kwh};
+            const int duration = row["duration_s"] | 1800;
+            const double kwh = row["kwh"].is<double>() ? row["kwh"].as<double>() : row["kw"].as<double>() * duration / 3600.0;
+            it->forecastSlots[it->forecastSlotCount++] = {s, kwh, duration};
         }
         it->todayTotalKwh = v["today_total_kwh"].is<double>() ? v["today_total_kwh"].as<double>() : 0.0;
         it->tomorrowTotalKwh = v["tomorrow_total_kwh"].is<double>() ? v["tomorrow_total_kwh"].as<double>() : 0.0;
@@ -313,9 +319,17 @@ bool acceptHaInput(const char* kind,const char* data,size_t size) {
         it->hasFog = v["fog"].is<bool>();
         it->fogVal = it->hasFog ? v["fog"].as<bool>() : false;
         it->spreadC = v["spread_c"].is<double>() ? v["spread_c"].as<double>() : 99.0;
-        it->radiationWm2 = v["radiation_w_m2"].is<double>() ? v["radiation_w_m2"].as<double>() : 0.0;
+        it->radiationWm2 = v["radiation_w_m2"].is<double>() ? v["radiation_w_m2"].as<double>() : -1.0;
+        it->visibilityKm = v["visibility_unit"] == "km" && range(v["visibility"], 0, 500)
+                               ? v["visibility"].as<double>() : -1.0;
     } else if(strcmp(kind,"load_profile")==0) {
-        it->hasLoad = true;
+        time_t reference = ts;
+        tm day{};
+        localtime_r(&reference, &day);
+        int year = day.tm_year + 1900, month = day.tm_mon + 1, date = day.tm_mday;
+        const char* iso = v["reference_date"] | "";
+        it->hasLoad = !*iso || sscanf(iso, "%4d-%2d-%2d", &year, &month, &date) == 3;
+        it->loadDay = year * 10000 + month * 100 + date;
         it->loadTodayKw = v["today_kw"].as<double>();
         it->loadTomorrowKw = v["tomorrow_kw"].as<double>();
     }
@@ -337,21 +351,38 @@ PredictiveInputs readPredictiveInputs(time_t nowUtc, time_t targetDeadlineUtc) {
         return inp.timestamp && nowMs - inp.acceptedAt < inp.validityMs;
     };
     if (freshAt(inputs[0])) {
-        out.forecastValid = true;
+        // Require continuous coverage from now to the local deadline.
+        time_t covered = nowUtc;
+        bool contiguous = true;
+        tm today{};
+        localtime_r(&nowUtc, &today);
         out.todayTotalKwh = inputs[0].todayTotalKwh;
         out.tomorrowTotalKwh = inputs[0].tomorrowTotalKwh;
         double sum = 0.0;
         for (size_t i = 0; i < inputs[0].forecastSlotCount; ++i) {
             const auto& slot = inputs[0].forecastSlots[i];
-            const int64_t slotEnd = slot.start + 1800;
+            const int64_t slotEnd = slot.start + slot.duration;
+            if (slotEnd <= nowUtc) continue;
+            const time_t start = slot.start;
+            tm day{};
+            localtime_r(&start, &day);
+            if (day.tm_year != today.tm_year || day.tm_yday != today.tm_yday) continue;
+            if (start <= nowUtc && slot.kwh * 3600.0 / slot.duration >= 0.05)
+                out.daylightForecast = true;
+            if (start < targetDeadlineUtc) {
+                if (start > covered || (covered > nowUtc && start < covered)) contiguous = false;
+                covered = slotEnd;
+            }
             if (slotEnd <= nowUtc || slot.start >= targetDeadlineUtc || slot.kwh <= 0.0) continue;
             const int64_t overlapStart = std::max<int64_t>(slot.start, nowUtc);
             const int64_t overlapEnd = std::min<int64_t>(slotEnd, targetDeadlineUtc);
             if (overlapEnd > overlapStart) {
-                sum += slot.kwh * (double(overlapEnd - overlapStart) / 1800.0);
+                sum += slot.kwh * (double(overlapEnd - overlapStart) / slot.duration);
             }
         }
-        out.remainingForecastKwh = sum;
+        out.forecastValid = contiguous && covered > nowUtc && covered >= targetDeadlineUtc &&
+                            out.todayTotalKwh > 0;
+        out.remainingForecastKwh = out.forecastValid ? sum : 0.0;
     }
     if (freshAt(inputs[1]) && inputs[1].hasRatio) {
         out.ratioValid = true;
@@ -361,12 +392,28 @@ PredictiveInputs readPredictiveInputs(time_t nowUtc, time_t targetDeadlineUtc) {
         out.weatherValid = true;
         out.fog = inputs[2].hasFog ? inputs[2].fogVal : false;
         out.spreadC = inputs[2].spreadC;
+        out.visibilityKm = inputs[2].visibilityKm;
         out.radiationWm2 = inputs[2].radiationWm2;
     }
     if (freshAt(inputs[3]) && inputs[3].hasLoad) {
-        out.loadProfileValid = true;
-        out.loadTodayKw = inputs[3].loadTodayKw;
-        out.loadTomorrowKw = inputs[3].loadTomorrowKw;
+        tm today{};
+        localtime_r(&nowUtc, &today);
+        const auto dayKey = [](const tm& day) {
+            return (day.tm_year + 1900) * 10000 + (day.tm_mon + 1) * 100 + day.tm_mday;
+        };
+        if (inputs[3].loadDay == dayKey(today)) {
+            out.loadProfileValid = true;
+            out.loadTodayKw = inputs[3].loadTodayKw;
+            out.loadTomorrowKw = inputs[3].loadTomorrowKw;
+        } else {
+            // Use the previous profile's next-day estimate across local midnight.
+            today.tm_mday--;
+            today.tm_isdst = -1;
+            if (mktime(&today) != time_t(-1) && inputs[3].loadDay == dayKey(today)) {
+                out.loadProfileValid = true;
+                out.loadTodayKw = inputs[3].loadTomorrowKw;
+            }
+        }
     }
     return out;
 }

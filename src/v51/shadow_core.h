@@ -26,7 +26,8 @@ struct PredictiveInputs {
   bool weatherValid = false;
   bool fog = false;
   double spreadC = 99.0;
-  double radiationWm2 = 0.0;
+  double radiationWm2 = -1.0, visibilityKm = -1.0;
+  bool daylightForecast = false;
   bool loadProfileValid = false;
   double loadTodayKw = 0.0;
   double loadTomorrowKw = 0.0;
@@ -164,6 +165,8 @@ struct Decision {
   static constexpr bool executed = false;
   int effectiveFloor = 20;
   int recommendedChargeA = 0;
+  int holdRemainingSec = -1, expectedSurplusWh = -1;
+  const char *fogSource = "NONE";
   bool fogActive = false, winterSeason = false, lowSunMode = false;
   bool usedForecast = false, usedRatio = false, usedWeather = false,
        usedLoadProfile = false;
@@ -281,6 +284,7 @@ public:
       done_ = false;
       nearTarget_ = false;
       exit_ = "UNCHANGED";
+      holdingValid_ = false;
       fullHoldAccumMs_ = 0;
       fullHoldLastTick_ = now;
       const bool initialRestore = (prevRevision == 0) && predInit_ &&
@@ -306,8 +310,9 @@ public:
     const auto soc = essential(e.soc, now, p.staleMs);
     const auto grid = essential(e.grid, now, p.staleMs);
     const auto batt = essential(e.battery, now, p.staleMs);
+    const bool automatic = p.predictive && (p.strategy == 0 || p.strategy == 1);
     const bool healthy =
-        !e.readHalted && e.goodReads && soc && grid && batt && *soc >= 0 &&
+        (!automatic || local) && !e.readHalted && e.goodReads && soc && grid && batt && *soc >= 0 &&
         *soc <= 100 && std::abs(*grid) <= 30000 && std::abs(*batt) <= 30000 &&
         std::abs(double(int32_t(e.grid.stamp - e.battery.stamp))) <=
             std::min(p.staleMs, 2000);
@@ -323,6 +328,7 @@ public:
         finish("MAINTENANCE_FAULT_ABORT");
     }
     if (!healthy) {
+      holdingValid_ = false;
       fullHoldAccumMs_ = 0;
       const auto stale = [&](const Sample &sample) {
         return sample.status == Quality::Valid &&
@@ -366,7 +372,7 @@ public:
 
     // Predictive & seasonal autonomous layer (ACTIVE in SHADOW when
     // p.predictive==1 and mode is SelfUse or ChargeFirst)
-    if (p.predictive && (p.strategy == 0 || p.strategy == 1)) {
+    if (automatic) {
       return tickPredictive(*soc, surplus, balance, pvAvailableW, volt, haveVoltage,
                             voltageSafe, p, now, local, pred, d);
     }
@@ -487,7 +493,9 @@ private:
   static bool isWinterDate(const Policy &p, const tm *local) {
     if (!local)
       return p.floor >= 20;
-    const int mmdd = (local->tm_mon + 1) * 100 + local->tm_mday;
+    int mmdd = (local->tm_mon + 1) * 100 + local->tm_mday;
+    if (mmdd == 229 && p.winterEnd == 228)
+      mmdd = 228;
     if (p.winterStart <= p.winterEnd)
       return mmdd >= p.winterStart && mmdd <= p.winterEnd;
     return mmdd >= p.winterStart || mmdd <= p.winterEnd;
@@ -537,13 +545,16 @@ private:
       const double onSpreadC = p.fogOnSpreadX10 / 10.0;
       const double offSpreadC = p.fogOffSpreadX10 / 10.0;
       const double offRatio = p.fogOffRatioPct / 100.0;
-      if (haFog)
+      // Darkness alone cannot establish fog. HA can still confirm it overnight.
+      const bool daylight = ha.daylightForecast || ha.radiationWm2 > 0;
+      const bool localFog = daylight && local && local->tm_hour < p.fogOnMaxHour &&
+                            ha.radiationWm2 >= 0 && ha.radiationWm2 < p.fogOnRadW &&
+                            ha.spreadC >= 0 && ha.spreadC <= onSpreadC;
+      if (haFog || localFog) {
         fogSticky_ = true;
-      else if (ha.spreadC <= onSpreadC && ha.radiationWm2 < double(p.fogOnRadW) &&
-               (!local || local->tm_hour < p.fogOnMaxHour))
-        fogSticky_ = true;
-      else if (!fogSticky_)
-        fogSticky_ = false;
+        d.fogSource = haFog ? "HA" : (ha.visibilityKm >= 0 && ha.visibilityKm < 1.0
+                                         ? "LOCAL_LOW_VISIBILITY" : "LOCAL");
+      }
       else if ((!haFog && ha.radiationWm2 >= double(p.fogOffRadW)) ||
                (ha.spreadC >= offSpreadC &&
                 ha.radiationWm2 >= double(p.fogOffComboRadW) &&
@@ -556,6 +567,8 @@ private:
     }
     const bool fogActive = fogSticky_;
     d.fogActive = fogActive;
+    if (fogActive && std::string_view(d.fogSource) == "NONE")
+      d.fogSource = "HYSTERESIS";
 
     double factor = 1.0;
     if (ha.ratioValid) {
@@ -563,7 +576,7 @@ private:
       factor = std::clamp(ha.ratio, 0.35, 1.0);
     }
     if (fogActive)
-      factor *= 0.30;
+      factor = std::min(factor, 0.30); // Avoid counting the same loss twice.
 
     // 3. Weekday vs Weekend load profile
     const bool isWeekend =
@@ -611,17 +624,13 @@ private:
         !pastDeadline && (expectedSurplusKwh < requiredInputKwh);
     const bool poorSolar =
         !ha.forecastValid || fogActive || todayLowTotal || forecastDeficit;
-    const bool lowSunMode = isWinter
-        ? (poorSolar || !tomorrowFavorable)
-        : ((!ha.forecastValid && !fogActive) ? false
-                                             : (poorSolar && !tomorrowFavorable));
-    d.lowSunMode = lowSunMode;
-    const bool allowLowSunGentle = !fogActive && ha.forecastValid &&
-                                   soc >= 80.0 && remainingHours > 1.0 &&
-                                   expectedSurplusKwh >= requiredInputKwh * 2.0;
-    const bool keepLowSunGentle = !fogActive && ha.forecastValid &&
-                                  soc >= 78.0 && remainingHours > 1.0 &&
-                                  expectedSurplusKwh >= requiredInputKwh * 1.6;
+    d.lowSunMode = poorSolar || (isWinter && !tomorrowFavorable);
+    if (ha.forecastValid)
+      d.expectedSurplusWh = int(std::lround(expectedSurplusKwh * 1000.0));
+    // One eligibility check for boot, recovery, persisted phases and daily restart.
+    const bool gentleAllowed = local && !isWinter && !poorSolar &&
+                               ha.todayTotalKwh > 0 && !pastDeadline &&
+                               soc > effectiveFloor && expectedSurplusKwh > 0;
 
     const double refVolt = haveVoltage ? *volt : (p.nominalMv / 1000.0);
     const int maxAmpW =
@@ -639,11 +648,12 @@ private:
     // 5. Closed-loop phase transitions
     if (!predInit_) {
       predInit_ = true;
-      if (soc >= double(p.target) - 0.5) {
+      if (soc >= double(p.target) && voltageSafe) {
         cyclePhase_ = CyclePhase::FullHold;
+        holdingValid_ = true;
         fullHoldAccumMs_ = 0;
         fullHoldLastTick_ = now;
-      } else if ((lowSunMode && !allowLowSunGentle) || soc <= effectiveFloor) {
+      } else if (isWinter || soc <= effectiveFloor || (!pastDeadline && !gentleAllowed)) {
         cyclePhase_ = CyclePhase::CaptureChargeFirst;
       } else if (remainingHours > 0.0 || inAnticipationWindow) {
         cyclePhase_ = CyclePhase::GentleCharge;
@@ -658,22 +668,30 @@ private:
     }
 
     bool justCompleted5MinHold = false;
-    const uint32_t dtMs =
-        now >= fullHoldLastTick_
-            ? std::min<uint32_t>(now - fullHoldLastTick_, 5000u)
-            : 0u;
+    const uint32_t dtMs = now - fullHoldLastTick_;
     fullHoldLastTick_ = now;
+    if (cyclePhase_ != CyclePhase::FullHold)
+      holdingValid_ = false;
+    // Re-evaluate persisted summer phases before processing the deadline.
+    if (isWinter && (cyclePhase_ == CyclePhase::GentleCharge ||
+                     (cyclePhase_ == CyclePhase::SelfUse && !dischargingCycle_))) {
+      cyclePhase_ = CyclePhase::CaptureChargeFirst;
+      d.transition = "CYCLE_CHARGE_FIRST";
+    }
 
     switch (cyclePhase_) {
     case CyclePhase::FullHold:
-      if (soc < double(p.target - p.hysteresis)) {
+      if (soc < double(p.target) || !voltageSafe) {
+        holdingValid_ = false;
         fullHoldAccumMs_ = 0;
         cyclePhase_ = CyclePhase::CaptureChargeFirst;
         d.transition = "HOLD_ABORTED_CHARGE";
       } else {
-        if (soc >= double(p.target) - 0.5) {
+        if (!holdingValid_ || dtMs > std::min<uint32_t>(5000u, p.staleMs))
+          fullHoldAccumMs_ = 0;
+        else
           fullHoldAccumMs_ += dtMs;
-        }
+        holdingValid_ = true;
         if (fullHoldAccumMs_ >= uint32_t(p.fullHoldSec) * 1000u) {
           fullHoldAccumMs_ = 0;
           dischargingCycle_ = true;
@@ -686,22 +704,22 @@ private:
       break;
 
     case CyclePhase::CaptureChargeFirst:
-      if (soc >= double(p.target) - 0.5) {
+      if (soc >= double(p.target) && voltageSafe) {
         cyclePhase_ = CyclePhase::FullHold;
+        holdingValid_ = true;
         fullHoldAccumMs_ = 0;
         d.transition = "FULL_HOLD_STARTED";
-      } else if ((!lowSunMode && soc > effectiveFloor + p.hysteresis &&
-                  remainingHours > 1.0 && ha.forecastValid &&
-                  expectedSurplusKwh >= requiredInputKwh * 1.15) ||
-                 allowLowSunGentle) {
+      } else if (gentleAllowed && soc > effectiveFloor + p.hysteresis &&
+                 remainingHours > 1.0 && expectedSurplusKwh >= requiredInputKwh * 1.15) {
         cyclePhase_ = CyclePhase::GentleCharge;
         d.transition = "SWITCH_GENTLE_TARGET";
       }
       break;
 
     case CyclePhase::GentleCharge:
-      if (soc >= double(p.target) - 0.5) {
+      if (soc >= double(p.target) && voltageSafe) {
         cyclePhase_ = CyclePhase::FullHold;
+        holdingValid_ = true;
         fullHoldAccumMs_ = 0;
         d.transition = "FULL_HOLD_STARTED";
       } else if (pastDeadline) {
@@ -709,7 +727,7 @@ private:
         cycleDay_ = currentDay;
         cyclePhase_ = CyclePhase::SelfUse;
         d.transition = "DEADLINE_REACHED_SELF_USE";
-      } else if (lowSunMode && !inAnticipationWindow && !keepLowSunGentle) {
+      } else if (!gentleAllowed) {
         cyclePhase_ = CyclePhase::CaptureChargeFirst;
         d.transition = "CYCLE_CHARGE_FIRST";
       }
@@ -719,15 +737,10 @@ private:
       if (soc <= effectiveFloor) {
         dischargingCycle_ = false;
         cycleDay_ = -1;
-        if ((lowSunMode && !allowLowSunGentle) || !ha.forecastValid || remainingHours <= 0.0) {
-          cyclePhase_ = CyclePhase::CaptureChargeFirst;
-          d.transition = "CYCLE_CHARGE_FIRST";
-        } else {
-          cyclePhase_ = CyclePhase::GentleCharge;
-          d.transition = "CYCLE_GENTLE_TARGET";
-        }
+        cyclePhase_ = CyclePhase::CaptureChargeFirst;
+        d.transition = "CYCLE_CHARGE_FIRST";
       } else if (!dischargingCycle_) {
-        if (lowSunMode && !allowLowSunGentle && !inAnticipationWindow) {
+        if (!gentleAllowed && !pastDeadline) {
           cyclePhase_ = CyclePhase::CaptureChargeFirst;
           d.transition = "CYCLE_CHARGE_FIRST";
         } else if (soc < double(p.target) &&
@@ -735,7 +748,7 @@ private:
           cyclePhase_ = CyclePhase::GentleCharge;
           d.transition = "CYCLE_GENTLE_TARGET";
         }
-      } else if (!lowSunMode && ha.forecastValid && remainingHours > 0.0 &&
+      } else if (gentleAllowed && remainingHours > 0.0 &&
                  soc < double(p.target - p.hysteresis) && local &&
                  cycleDay_ >= 0 && currentDay > cycleDay_) {
         dischargingCycle_ = false;
@@ -751,6 +764,8 @@ private:
         cyclePhase_ == CyclePhase::FullHold) {
       d.strategy = Strategy::ChargeFirst;
       const bool holding100 = (cyclePhase_ == CyclePhase::FullHold);
+      if (holding100)
+        d.holdRemainingSec = p.fullHoldSec - int(fullHoldAccumMs_ / 1000u);
       d.phase = holding100 ? "FULL_HOLD_5M" : "CAPTURE_CHARGE_FIRST";
       d.state = holding100 ? "HOLD_100" : "CAPTURE";
       const int cap = std::min(fullChargeCap, p.chargeFirstW);
@@ -784,7 +799,7 @@ private:
                                (p.deadlineMinute - localMin) <= 60) ||
                               rawGentleW >= int(cap * 0.9);
       const int targetCapW = inRecovery ? cap : gentleW;
-      const bool permitGrid = p.gridCharge;
+      const bool permitGrid = p.gridCharge && !p.surplusOnly;
 
       d.state = inRecovery ? "RECOVERY" : "GENTLE";
       d.missingWh = deficitFullKwh * 1000.0;
@@ -873,16 +888,7 @@ private:
                      ? *priorW_
                      : std::clamp(selected, *priorW_ - step, *priorW_ + step);
     }
-    const int finalUpper =
-        (voltageSafe && soc < p.ceiling && priorW_ &&
-         effective_ == d.strategy && d.strategy == Strategy::ChargeFirst &&
-         !d.gridPermitted && p.surplusOnly && p.surplusDamping == 1 &&
-         bounded > 0 && bounded < *priorW_)
-            ? std::min({p.charge, std::max(*d.upper, selected),
-                        std::max(0, d.surplusW) + 200})
-            : *d.upper;
-    if (finalUpper > *d.upper)
-      d.upper = finalUpper;
+    // Filtering can slow a rise but must never increase the computed envelope.
     d.finalWatts = std::clamp(selected, *d.lower, *d.upper);
 
     // Explicit disposition: never leave a modified or cancelled candidate
@@ -955,6 +961,7 @@ private:
        hasLastPolicy_ = false;
   int lastPredictive_ = 0, lastStrategy_ = 0, cycleDay_ = -1, fogDay_ = -1;
   CyclePhase cyclePhase_ = CyclePhase::SelfUse;
+  bool holdingValid_ = false;
   uint32_t fullHoldAccumMs_ = 0, fullHoldLastTick_ = 0, fogLastWeatherMs_ = 0;
 
 };

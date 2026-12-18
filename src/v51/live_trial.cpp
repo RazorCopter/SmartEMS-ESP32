@@ -70,7 +70,7 @@ std::optional<int> syncedInverterExportW;
 std::optional<uint32_t> lastExportSyncAttemptMs;
 constexpr uint16_t kInverterSocMinReg = 0x0BBE;      // Limite SOC (Scarica), scale 0.1 (%)
 constexpr uint16_t kInverterExportLimitReg = 0x07FE; // Limite Potenza Immissione, scale 5 (W)
-constexpr uint32_t kInverterSyncRetryMs = 300000u;   // 5 min retry backoff on failure
+constexpr uint32_t kInverterSyncRetryMs = 300000u;   // 5 min readback interval and retry backoff
 unsigned dailyModeSwitches = 0, accountedModeWrites = 0;
 int switchDay = -1;
 bool budgetLoaded = false;
@@ -339,6 +339,10 @@ bool tryArmLive(AforeReader& reader, Decision decision, uint32_t now, bool healt
 
 bool liveTrialActive() { return active.load(); }
 
+bool liveNativeDelegated() {
+    const std::lock_guard guard(trialMutex);
+    return active.load() && snapshot.operatingLive && snapshot.delegatedNative;
+}
 bool liveTrialExecuted() {
     const std::lock_guard guard(trialMutex);
     return active.load() && snapshot.operatingLive && !snapshot.delegatedNative && snapshot.confirmedWatts.has_value();
@@ -591,10 +595,9 @@ void serviceLiveTrial(AforeReader& reader, Decision decision, uint32_t now, bool
         decision.strategy != Strategy::Safe && decision.strategy != Strategy::Native;
     const auto socNow = reader.state().soc.usable(now);
     // Read-before-write sync of inverter Control registers (0x0BBE SOC_min, 0x07FE Export Cap)
-    if (!trainer && healthy && reader.ownsBus()) {
+    if (!trainer && healthy && usable && socNow && !reader.state().readHalted && reader.ownsBus()) {
         const int targetSocPct = std::clamp(decision.effectiveFloor, 10, 50);
-        if ((!syncedInverterSocMinPct || *syncedInverterSocMinPct != targetSocPct) &&
-            (!lastSocMinSyncAttemptMs || (now - *lastSocMinSyncAttemptMs >= kInverterSyncRetryMs))) {
+        if (!lastSocMinSyncAttemptMs || (now - *lastSocMinSyncAttemptMs >= kInverterSyncRetryMs)) {
             lastSocMinSyncAttemptMs = now;
             uint16_t obs = 0;
             bool wrote = false;
@@ -606,13 +609,13 @@ void serviceLiveTrial(AforeReader& reader, Decision decision, uint32_t now, bool
                          targetSocPct, unsigned(obs), wrote ? 1 : 0);
                 recordLog(msg);
             } else {
+                syncedInverterSocMinPct.reset();
                 recordLog("INVERTER_SOC_MIN_SYNC_FAILED reg=0x0BBE");
             }
         }
         if (trialPolicy.exportLimit > 0) {
             const int targetExportW = std::clamp((trialPolicy.exportLimit / 5) * 5, 0, 5000);
-            if ((!syncedInverterExportW || *syncedInverterExportW != targetExportW) &&
-                (!lastExportSyncAttemptMs || (now - *lastExportSyncAttemptMs >= kInverterSyncRetryMs))) {
+            if (!lastExportSyncAttemptMs || (now - *lastExportSyncAttemptMs >= kInverterSyncRetryMs)) {
                 lastExportSyncAttemptMs = now;
                 uint16_t obs = 0;
                 bool wrote = false;
@@ -624,6 +627,7 @@ void serviceLiveTrial(AforeReader& reader, Decision decision, uint32_t now, bool
                              targetExportW, unsigned(obs), wrote ? 1 : 0);
                     recordLog(msg);
                 } else {
+                    syncedInverterExportW.reset();
                     recordLog("INVERTER_EXPORT_LIMIT_SYNC_FAILED reg=0x07FE");
                 }
             }
