@@ -1893,8 +1893,13 @@ static void test_status_payload_reports_clock_sync_state() {
     TEST_ASSERT_TRUE(doc["bridge"]["ntp_server"].isNull());
     TEST_ASSERT_TRUE(doc["bridge"]["ntp_server_source"].isNull());
 
+#ifdef _WIN32
+    _putenv_s("TZ", "UTC0");
+    _tzset();
+#else
     setenv("TZ", "UTC0", 1);
     tzset();
+#endif
     BridgeInfo synced       = makeBridge();
     synced.timeSynced       = true;
     synced.currentEpoch     = 1704067200;  // 2024-01-01 00:00:00 UTC

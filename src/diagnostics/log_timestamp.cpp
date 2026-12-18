@@ -27,7 +27,11 @@ size_t formatIsoLocalTime(char* buf, size_t n, time_t epoch) {
         return 0;
     }
     std::tm tm{};
+#ifdef _WIN32
+    if (localtime_s(&tm, &epoch) != 0) {
+#else
     if (localtime_r(&epoch, &tm) == nullptr) {
+#endif
         return 0;
     }
     return std::strftime(buf, n, "%Y-%m-%d %H:%M:%S", &tm);  // 0 if it did not fit

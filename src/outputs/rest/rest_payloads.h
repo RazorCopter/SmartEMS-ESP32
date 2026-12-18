@@ -173,9 +173,11 @@ bool buildRegisterReadPayload(const RegisterReadReport& report, std::string& out
                               size_t maxBytes = kMaxResponseBytes);
 
 /// Drivers compiled into this build. The discovery wizard needs this rather than a hardcoded
-/// list in the frontend.
+/// list in the frontend. The full profile catalog includes both IDs and translated
+/// labels and needs a larger budget than an individual device response.
+inline constexpr size_t kMaxDriverCatalogBytes = 16384;
 bool buildDriversPayload(const std::vector<DriverDescriptor>& drivers, std::string& out,
-                         size_t maxBytes = kMaxResponseBytes);
+                         size_t maxBytes = kMaxDriverCatalogBytes);
 
 /// Recent log lines, oldest first. Bounded separately: a hex-dump log is bulkier than any
 /// other response, and truncating it silently would defeat the point of reading it.

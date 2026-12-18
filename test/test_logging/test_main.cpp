@@ -19,8 +19,13 @@ using heliograph::log::formatLogTimestamp;
 namespace {
 
 void setTz(const char* tz) {
+#ifdef _WIN32
+    _putenv_s("TZ", tz);
+    _tzset();
+#else
     setenv("TZ", tz, 1);
     tzset();
+#endif
 }
 
 }  // namespace
